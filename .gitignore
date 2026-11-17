@@ -3,3 +3,7 @@ runs/
 dumps/
 connection.json
 *.log
+kaihen/build/
+kaihen/*.elf
+kaihen/*.nacp
+kaihen/*.nro
