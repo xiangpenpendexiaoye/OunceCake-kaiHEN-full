@@ -23,6 +23,20 @@ Result card_mount_exefs(u64 program_id, const char *content_path, FsContentAttri
         fprintf(stderr, "Could not open HEN session: %08x\n", rc);
         return rc;
     }
+    HenStatus status;
+    rc = henGetStatus(&hen, &status);
+    if (R_FAILED(rc)) {
+        fprintf(stderr, "Could not query HEN version: %08x\n", rc);
+        serviceClose(&hen);
+        return rc;
+    }
+    // Loader-root command 23 first appeared in protocol 7.
+    if (status.protocol_version < 7) {
+        printf("kaiHEN protocol %u is too old; ExeFS needs 20261117b or newer.\n",
+               status.protocol_version);
+        serviceClose(&hen);
+        return MAKERESULT(Module_Libnx, LibnxError_NotInitialized);
+    }
     Handle root = INVALID_HANDLE;
     rc = henGetLoaderRoot(&hen, &root);
     serviceClose(&hen);

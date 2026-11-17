@@ -21,6 +21,8 @@ select a game, A to confirm, B to cancel. The files go to
 `sdmc:/switch/OunceCake/dumps/<application-id>/{romfs,exefs}/`.
 The ExeFS mount uses kaiHEN's loader-root handoff rather than requiring an
 `fsp-ldr` service override.
+This requires kaiHEN 20261117b or newer (HEN protocol 7); older builds
+cannot open cartridge ExeFS and stop before creating a dump.
 
 Existing title directories are never overwritten. If a copy fails or is
 cancelled, its **partial output remains**; move or remove it before trying
