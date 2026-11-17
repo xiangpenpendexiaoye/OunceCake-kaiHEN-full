@@ -19,6 +19,8 @@ Build with `DEVKITPRO=/path/to/devkitpro make -C kaihen`, then copy
 Insert your game card and launch it through kaiHEN's hbmenu. Use Up/Down to
 select a game, A to confirm, B to cancel. The files go to
 `sdmc:/switch/OunceCake/dumps/<application-id>/{romfs,exefs}/`.
+The ExeFS mount uses kaiHEN's loader-root handoff rather than requiring an
+`fsp-ldr` service override.
 
 Existing title directories are never overwritten. If a copy fails or is
 cancelled, its **partial output remains**; move or remove it before trying
