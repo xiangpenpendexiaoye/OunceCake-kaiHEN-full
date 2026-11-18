@@ -54,6 +54,20 @@ RomFS entry names longer than libounce's 255-byte directory enumeration limit;
 it leaves partial output instead of silently skipping files.
 Keep the dumped, unencrypted game files private.
 
+## Standalone SD FTP recovery
+
+Build the SDL-free, read-only FTP NRO with:
+
+```sh
+DEVKITPRO=/path/to/devkitpro make -C kaihen TARGET=ouncecake-ftpd BUILD=build-ftpd SOURCES=../ftpd APP_TITLE="OunceCake SD FTP"
+```
+
+Netload `kaihen/ouncecake-ftpd.nro`; the FTP server starts immediately on port
+1337. Connect anonymously on your trusted LAN. `/` is the SD root, so the dump log
+is `/switch/OunceCake/dump.log`. Uploads, deletion, rename, and directory mutation
+are disabled. No internal filesystems are exposed. B stops FTP and returns to
+hbmenu; running it does not require rebooting kaiHEN.
+
 ## Disclaimer
 
 For the love of God, do NOT share any files you rip using this tool. It is to be used with ONLY your own games on your OWN system. This tool doesn't provide system keys or any method to decrypt files. The files are loaded normally by the system, then pulled over FTP.
