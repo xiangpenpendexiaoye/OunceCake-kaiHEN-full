@@ -7,6 +7,20 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+static unsigned reported_files;
+static uint64_t reported_bytes;
+
+static bool progress(uint64_t bytes, unsigned files, const char *filename)
+{
+    struct stat st;
+    assert(stat(filename, &st) == 0 && S_ISREG(st.st_mode));
+    assert(files == reported_files + 1);
+    assert(bytes >= reported_bytes);
+    reported_files = files;
+    reported_bytes = bytes;
+    return true;
+}
+
 int main(void)
 {
     char root[] = "/tmp/ouncecake-copy-XXXXXX";
@@ -30,7 +44,8 @@ int main(void)
     assert(file);
     assert(fwrite("ABCDEFGHIJKLMNOPQRST", 1, 20, file) == 20);
     assert(fclose(file) == 0);
-    assert(copy_tree(source, destination, NULL) == 0);
+    assert(copy_tree(source, destination, progress) == 0);
+    assert(reported_files == 2 && reported_bytes == 29);
     file = fopen(copied, "rb");
     assert(file);
     char bytes[9];

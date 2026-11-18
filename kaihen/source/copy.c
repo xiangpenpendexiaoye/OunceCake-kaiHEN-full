@@ -24,7 +24,7 @@ static unsigned char buffer[64 * 1024];
 typedef struct {
     uint64_t bytes;
     unsigned files;
-    bool (*progress)(uint64_t, unsigned);
+    bool (*progress)(uint64_t, unsigned, const char *);
 } CopyState;
 
 static int copy_file(const char *source, const char *destination, uint64_t size, CopyState *state)
@@ -84,7 +84,7 @@ static int copy_file(const char *source, const char *destination, uint64_t size,
             state->bytes += count;
             if (state->progress && (state->bytes / (1024 * 1024) !=
                                     (state->bytes - count) / (1024 * 1024)) &&
-                !state->progress(state->bytes, state->files)) {
+                !state->progress(state->bytes, state->files, source)) {
                 fprintf(stderr, "Dump cancelled\n");
                 failed = 1;
             }
@@ -100,7 +100,7 @@ static int copy_file(const char *source, const char *destination, uint64_t size,
     }
     if (!failed) {
         state->files++;
-        if (state->progress && !state->progress(state->bytes, state->files))
+        if (state->progress && !state->progress(state->bytes, state->files, source))
             failed = 1;
     }
     return failed ? -1 : 0;
@@ -171,7 +171,7 @@ static int copy_directory(char *source, char *destination, CopyState *state)
 }
 
 int copy_tree(const char *source, const char *destination,
-              bool (*progress)(uint64_t, unsigned))
+              bool (*progress)(uint64_t, unsigned, const char *))
 {
     if (!source || !destination || strlen(source) >= PATH_LIMIT ||
         strlen(destination) >= PATH_LIMIT)

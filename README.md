@@ -24,6 +24,11 @@ The ExeFS mount uses kaiHEN's loader-root handoff rather than requiring an
 This requires kaiHEN 20261117b or newer (HEN protocol 7); older builds
 cannot open cartridge ExeFS and stop before creating a dump.
 
+The pastel console dashboard shows total files, MiB copied, average throughput,
+elapsed time, the last seen filename, and the four most recently completed files.
+Its animated bar indicates activity, not percentage: no extra cartridge scan is
+performed to calculate a total. Copying, output paths, and cancellation are unchanged.
+
 Existing title directories are never overwritten. If a copy fails or is
 cancelled, its **partial output remains**; move or remove it before trying
 again. Files over FAT32's 4 GiB limit are split into numbered 2 GiB

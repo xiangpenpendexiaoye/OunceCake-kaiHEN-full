@@ -1,5 +1,6 @@
 #include "card.h"
 #include "copy.h"
+#include "ui.h"
 
 #include <errno.h>
 #include <inttypes.h>
@@ -12,17 +13,10 @@
 
 static PadState pad;
 
-static bool report_progress(uint64_t bytes, unsigned files)
+static bool report_progress(uint64_t bytes, unsigned files, const char *filename)
 {
-    static uint64_t last_megabytes;
-    static unsigned last_files;
-    uint64_t megabytes = bytes / (32 * 1024 * 1024);
-    if (megabytes != last_megabytes || files / 100 != last_files / 100) {
-        printf("%u files, %" PRIu64 " MiB copied\n", files, bytes / (1024 * 1024));
+    if (ui_progress(bytes, files, filename, armTicksToNs(armGetSystemTick())))
         consoleUpdate(NULL);
-        last_megabytes = megabytes;
-        last_files = files;
-    }
     padUpdate(&pad);
     return appletMainLoop() && !(padGetButtonsDown(&pad) & HidNpadButton_B);
 }
@@ -30,12 +24,7 @@ static bool report_progress(uint64_t bytes, unsigned files)
 static bool select_game(const NcmContentMetaKey *keys, int count, int *selected)
 {
     while (appletMainLoop()) {
-        consoleClear();
-        printf("OunceCake for kaiHEN - inserted game card\n\n"
-               "Game %d/%d: %016" PRIx64 " (version %u)\n\n"
-               "Up/Down: select   A: dump base game   B: exit\n"
-               "Only your inserted cartridge is read.\n",
-               *selected + 1, count, keys[*selected].id, keys[*selected].version);
+        ui_card(keys[*selected].id, keys[*selected].version, *selected, count);
         consoleUpdate(NULL);
         for (;;) {
             if (!appletMainLoop())
@@ -112,6 +101,8 @@ static int run_dump(void)
         status = 0;
         goto done;
     }
+    ui_header("opening your game card...");
+    consoleUpdate(NULL);
 
     rc = ncmOpenContentStorage(&storage, NcmStorageId_GameCard);
     if (R_FAILED(rc)) {
@@ -188,12 +179,14 @@ static int run_dump(void)
     }
     char destination[sizeof(title_dir) + 8];
     snprintf(destination, sizeof(destination), "%s/romfs", title_dir);
-    puts("Dumping cartridge RomFS... B cancels");
+    ui_begin("01 / ROMFS - assets, sounds, and little worlds", title_dir,
+             armTicksToNs(armGetSystemTick()));
     consoleUpdate(NULL);
     if (copy_tree("game:/", destination, report_progress))
         goto done;
     snprintf(destination, sizeof(destination), "%s/exefs", title_dir);
-    puts("Dumping cartridge ExeFS... B cancels");
+    ui_begin("02 / EXEFS - the program behind the adventure", title_dir,
+             armTicksToNs(armGetSystemTick()));
     consoleUpdate(NULL);
     if (copy_tree("code:/", destination, report_progress))
         goto done;
@@ -222,8 +215,10 @@ int main(void)
     consoleDebugInit(debugDevice_CONSOLE);
     padConfigureInput(1, HidNpadStyleSet_NpadStandard);
     padInitializeDefault(&pad);
+    ui_header("looking for a little adventure...");
     int status = run_dump();
-    puts("Press B to exit.");
+    ui_finish(status);
+    puts("\n[B] Back to homebrew menu");
     consoleUpdate(NULL);
     while (appletMainLoop()) {
         padUpdate(&pad);
