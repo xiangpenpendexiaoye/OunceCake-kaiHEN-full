@@ -16,8 +16,9 @@ images, tickets or keys, and it does not start an FTP server.
 
 Build with `DEVKITPRO=/path/to/devkitpro make -C kaihen`, then copy
 `kaihen/ouncecake-card.nro` to `sdmc:/switch/ouncecake-card.nro`.
-Insert your game card and launch it through kaiHEN's hbmenu. Use Up/Down to
-select a game, A to confirm, B to cancel. The files go to
+Insert your game card and launch it through kaiHEN's hbmenu. Tap Prev/Next and
+Start Dump on the touchscreen, or use Up/Down and A. Cancel/Back also works with B.
+The files go to
 `sdmc:/switch/OunceCake/dumps/<application-id>/{romfs,exefs}/`.
 If that title directory already exists, a new `-001`, `-002`, ... directory is
 created instead. Existing files and partial dumps are never modified or resumed.
@@ -26,14 +27,17 @@ The ExeFS mount uses kaiHEN's loader-root handoff rather than requiring an
 This requires kaiHEN 20261117b or newer (HEN protocol 7); older builds
 cannot open cartridge ExeFS and stop before creating a dump.
 
-The pastel console dashboard shows total files, MiB copied, recent and average
-throughput, elapsed time, the last seen filename, and four recently completed files.
-Its animated bar indicates activity, not percentage: no extra cartridge scan is
+The graphical touchscreen UI draws pastel panels, a cake illustration, large
+touch buttons, total files, MiB copied, recent and average throughput, elapsed time,
+and recent filenames. Buttons activate on release; dragging off cancels a tap,
+and a held touch cannot carry an action across screens. Controller input remains
+available. Error notes stay on the result screen, with full details in the SD log.
+The animated bar indicates activity, not percentage: no extra cartridge scan is
 performed to calculate a total. Bulk copying uses a page-aligned 1 MiB buffer and
 direct sequential I/O; it handles short writes without concurrent SD transfers.
-Long filenames are shortened only on screen to fit the 80-column console.
+Long filenames are shortened only on screen, not renamed in the dump.
 
-After confirming a game with A, run diagnostics are appended to
+After confirming a game, run diagnostics are appended to
 `sdmc:/switch/OunceCake/dump.log`. Each entry is flushed and synced; copy failures
 include the operation, full source and destination paths, errno, and byte offset.
 Only stage changes and errors are logged, not every file. If the SD is full or

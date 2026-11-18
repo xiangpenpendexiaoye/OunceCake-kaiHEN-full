@@ -1,6 +1,6 @@
 #include "card.h"
 #include <kaihen.h>
-#include <stdio.h>
+#include "log.h"
 
 static Service loader;
 static bool code_mounted;
@@ -15,24 +15,24 @@ Result card_mount_exefs(u64 program_id, const char *content_path, FsContentAttri
     Service ro, hen;
     Result rc = kaihenGetRoSession(&ro);
     if (R_FAILED(rc)) {
-        fprintf(stderr, "No kaiHEN RO session: %08x\n", rc);
+        dump_log("No kaiHEN RO session: %08x\n", rc);
         return rc;
     }
     rc = kaihenOpenHomebrewSession(&ro, &hen);
     if (R_FAILED(rc)) {
-        fprintf(stderr, "Could not open HEN session: %08x\n", rc);
+        dump_log("Could not open HEN session: %08x\n", rc);
         return rc;
     }
     HenStatus status;
     rc = henGetStatus(&hen, &status);
     if (R_FAILED(rc)) {
-        fprintf(stderr, "Could not query HEN version: %08x\n", rc);
+        dump_log("Could not query HEN version: %08x\n", rc);
         serviceClose(&hen);
         return rc;
     }
     // Loader-root command 23 first appeared in protocol 7.
     if (status.protocol_version < 7) {
-        printf("kaiHEN protocol %u is too old; ExeFS needs 20261117b or newer.\n",
+        dump_log("kaiHEN protocol %u is too old; ExeFS needs 20261117b or newer.\n",
                status.protocol_version);
         serviceClose(&hen);
         return MAKERESULT(Module_Libnx, LibnxError_NotInitialized);
@@ -41,13 +41,13 @@ Result card_mount_exefs(u64 program_id, const char *content_path, FsContentAttri
     rc = henGetLoaderRoot(&hen, &root);
     serviceClose(&hen);
     if (R_FAILED(rc)) {
-        fprintf(stderr, "Could not obtain loader root: %08x\n", rc);
+        dump_log("Could not obtain loader root: %08x\n", rc);
         return rc;
     }
     serviceCreate(&loader, root);
     rc = serviceConvertToDomain(&loader);
     if (R_FAILED(rc)) {
-        fprintf(stderr, "Could not convert loader root: %08x\n", rc);
+        dump_log("Could not convert loader root: %08x\n", rc);
         serviceClose(&loader);
         return rc;
     }
@@ -67,7 +67,7 @@ Result card_mount_exefs(u64 program_id, const char *content_path, FsContentAttri
         .out_objects = &code_fs.s,
     );
     if (R_FAILED(rc)) {
-        fprintf(stderr, "Cartridge CodeFS rejected: %08x\n", rc);
+        dump_log("Cartridge CodeFS rejected: %08x\n", rc);
         serviceClose(&loader);
         return rc;
     }

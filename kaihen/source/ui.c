@@ -4,152 +4,330 @@
 #include <stdio.h>
 #include <string.h>
 
-#define PINK "\x1b[95m"
-#define MINT "\x1b[96m"
-#define CREAM "\x1b[97m"
-#define MUTED "\x1b[37m"
-#define RESET "\x1b[0m"
-// Leave room for the label and margins in libounce's 80-column console.
+#define RGB(r,g,b) ((uint32_t)(r) | (uint32_t)(g) << 8 | (uint32_t)(b) << 16 | 0xff000000u)
+#define BG RGB(252,244,248)
+#define PAPER RGB(255,252,254)
+#define PINK RGB(245,211,227)
+#define BERRY RGB(151,55,96)
+#define MINT RGB(215,241,232)
+#define INK RGB(67,48,66)
+#define MUTED RGB(111,91,109)
 #define NAME_WIDTH 63
 #define RECENT_FILES 4
+#define LOG_LINES 8
+
+enum Screen { Status, Selection, Copying, Finished };
+typedef struct { int x, y, w, h; UiAction action; const char *label; } Button;
+static const Button previous = {864,252,144,64,UiPrevious,"< Prev"};
+static const Button next = {1032,252,144,64,UiNext,"Next >"};
+static const Button start = {864,504,368,88,UiStart,"Start dump [A]"};
+static const Button back = {48,620,224,64,UiBack,"Back [B]"};
+static const Button cancel = {1032,574,200,72,UiBack,"Cancel [B]"};
+static const Button done = {944,620,288,64,UiBack,"Homebrew [B]"};
 
 static struct {
-    bool active;
+    enum Screen screen, touch_screen;
+    bool active, touching;
+    UiAction pressed;
+    int status, selected, count;
+    uint64_t id;
+    uint32_t version;
     const char *stage;
-    uint64_t started, now, drawn, bytes, previous_bytes;
-    uint64_t sampled, sampled_bytes;
+    uint64_t started, now, drawn, bytes, previous_bytes, sampled, sampled_bytes;
     double recent_rate;
-    unsigned files, previous_files, recent_count;
-    char current[NAME_WIDTH + 1];
+    unsigned files, previous_files, recent_count, log_count;
+    char heading[80], destination[128], current[NAME_WIDTH + 1];
     char recent[RECENT_FILES][NAME_WIDTH + 1];
+    char messages[LOG_LINES][70];
 } view;
+static const uint16_t *font;
+static uint32_t *canvas;
+static unsigned pitch;
+
+static void rect(int x, int y, int w, int h, uint32_t color)
+{
+    int x0 = x < 0 ? 0 : x, y0 = y < 0 ? 0 : y;
+    int x1 = x + w > UI_WIDTH ? UI_WIDTH : x + w;
+    int y1 = y + h > UI_HEIGHT ? UI_HEIGHT : y + h;
+    for (int j = y0; j < y1; ++j)
+        for (int i = x0; i < x1; ++i)
+            canvas[j * pitch + i] = color;
+}
+
+static void round_rect(int x, int y, int w, int h, int radius, uint32_t color)
+{
+    for (int row = 0; row < h; ++row) {
+        int dy = row < radius ? radius - row - 1 :
+                 row >= h - radius ? row - (h - radius) : 0;
+        int inset = 0;
+        while ((radius - inset) * (radius - inset) + dy * dy > radius * radius)
+            ++inset;
+        rect(x + inset, y + row, w - 2 * inset, 1, color);
+    }
+}
+
+static void text(int x, int y, int scale, int max_chars, const char *string, uint32_t color)
+{
+    for (int n = 0; string[n] && n < max_chars; ++n) {
+        unsigned char c = (unsigned char)string[n];
+        if (c < 32 || c > 126)
+            c = '?';
+        for (int row = 0; row < 16; ++row)
+            for (int col = 0; col < 16; ++col)
+                if (font[c * 16 + row] & (0x8000u >> col))
+                    rect(x + (n * 16 + col) * scale, y + row * scale,
+                         scale, scale, color);
+    }
+}
+
+static void button(const Button *b, uint32_t color)
+{
+    round_rect(b->x, b->y + 4, b->w, b->h, 20, PINK);
+    round_rect(b->x, b->y, b->w, b->h, 20, color);
+    text(b->x + (b->w - (int)strlen(b->label) * 16) / 2,
+         b->y + (b->h - 16) / 2, 1, b->w / 16, b->label, INK);
+}
+
+static void cake(void)
+{
+    round_rect(1082,110,142,12,6,PINK);
+    round_rect(1092,62,122,54,12,RGB(238,183,166));
+    rect(1092,84,122,10,PAPER);
+    round_rect(1086,48,134,28,14,PAPER);
+    round_rect(1092,60,18,26,9,PAPER);
+    round_rect(1188,60,18,22,9,PAPER);
+    round_rect(1142,32,22,24,11,BERRY);
+    rect(1152,24,4,12,MUTED);
+    round_rect(1118,91,6,9,3,INK);
+    round_rect(1178,91,6,9,3,INK);
+    rect(1146,101,12,3,INK);
+    rect(1100,54,8,3,BERRY);
+    rect(1174,59,8,3,BERRY);
+    rect(1130,61,3,7,MINT);
+}
 
 static void display_name(char out[NAME_WIDTH + 1], const char *name)
 {
     size_t length = strlen(name);
-    size_t start = length > NAME_WIDTH ? length - (NAME_WIDTH - 3) : 0;
+    size_t start_at = length > NAME_WIDTH ? length - (NAME_WIDTH - 3) : 0;
     size_t used = 0;
-    if (start) {
+    if (start_at) {
         memcpy(out, "...", 3);
         used = 3;
     }
-    for (size_t i = start; i < length; ++i) {
+    for (size_t i = start_at; i < length; ++i) {
         unsigned char c = (unsigned char)name[i];
         out[used++] = c >= 32 && c <= 126 ? (char)c : '?';
     }
     out[used] = 0;
 }
 
+static void metric(int x, const char *label, const char *value, const char *detail)
+{
+    round_rect(x,246,272,132,20,PAPER);
+    text(x+20,264,1,14,label,MUTED);
+    int scale = strlen(value) > 7 ? 1 : 2;
+    text(x+20,298,scale,14,value,INK);
+    text(x+20,348,1,14,detail,MUTED);
+}
+
+void ui_set_font(const uint16_t *data)
+{
+    font = data;
+}
+
+void ui_render(uint32_t *pixels, unsigned stride)
+{
+    canvas = pixels;
+    pitch = stride;
+    rect(0,0,UI_WIDTH,UI_HEIGHT,BG);
+    text(48,44,2,20,"OunceCake",BERRY);
+    text(50,96,1,60,"a little slice of your game card",MUTED);
+    round_rect(816,50,224,42,18,MINT);
+    text(848,63,1,10,"CARD -> SD",INK);
+    cake();
+    char value[80], detail[80];
+    if (view.screen == Selection) {
+        round_rect(48,152,1184,300,24,PAPER);
+        snprintf(value,sizeof(value),"GAME %d / %d",view.selected+1,view.count);
+        text(80,188,1,40,value,BERRY);
+        text(80,236,1,42,"INSERTED CARTRIDGE",MUTED);
+        snprintf(value,sizeof(value),"%016" PRIx64,view.id);
+        text(80,270,2,20,value,INK);
+        snprintf(value,sizeof(value),"Version %" PRIu32,view.version);
+        text(80,330,1,42,value,MUTED);
+        text(80,396,1,65,"Base RomFS + ExeFS. No updates, DLC, tickets, or keys.",MUTED);
+        button(&previous,MINT);
+        button(&next,MINT);
+        round_rect(48,480,768,116,20,MINT);
+        text(72,504,1,44,"Your previous dumps stay safe.",INK);
+        text(72,542,1,44,"Retries automatically use a new folder.",MUTED);
+        button(&start,PINK);
+        button(&back,PAPER);
+        text(320,644,1,50,"Touch a button, or use Up / Down / A / B.",MUTED);
+    } else if (view.screen == Copying) {
+        round_rect(48,152,1184,70,24,PAPER);
+        text(72,180,1,70,view.stage,BERRY);
+        uint64_t seconds = (view.now-view.started)/1000000000ULL;
+        double elapsed = (view.now-view.started)/1000000000.0;
+        double mib = (view.previous_bytes+view.bytes)/(1024.0*1024.0);
+        snprintf(value,sizeof(value),"%u",view.previous_files+view.files);
+        metric(48,"FILES COPIED",value,"little pieces");
+        snprintf(value,sizeof(value),"%.1f",mib);
+        metric(352,"MiB COPIED",value,"saved to SD");
+        snprintf(value,sizeof(value),"%.2f",view.recent_rate);
+        snprintf(detail,sizeof(detail),"avg %.2f MiB/s",elapsed>0?mib/elapsed:0.0);
+        metric(656,"NOW MiB/s",value,detail);
+        snprintf(value,sizeof(value),"%02" PRIu64 ":%02" PRIu64 ":%02" PRIu64,
+                 seconds/3600,seconds/60%60,seconds%60);
+        metric(960,"ELAPSED",value,"nice and easy");
+        round_rect(48,406,1184,18,9,PINK);
+        unsigned pos = (unsigned)((view.now-view.started)/10000000ULL%2088);
+        if (pos>1044) pos=2088-pos;
+        round_rect(48+(int)pos,406,140,18,9,BERRY);
+        text(48,440,1,74,"Activity, not percentage - total size is unknown.",MUTED);
+        round_rect(48,474,1184,52,16,PAPER);
+        text(64,492,1,8,"File",BERRY);
+        text(160,492,1,66,view.current,MUTED);
+        round_rect(48,544,952,116,20,PAPER);
+        text(68,554,1,40,"FRESHLY COPIED",BERRY);
+        unsigned visible=view.recent_count<RECENT_FILES?view.recent_count:RECENT_FILES;
+        for(unsigned i=0;i<visible;++i)
+            text(68,578+(int)i*20,1,56,view.recent[(view.recent_count-1-i)%RECENT_FILES],MUTED);
+        button(&cancel,PINK);
+        text(1032,654,1,12,"No resume.",MUTED);
+        text(48,686,1,74,"SD-only log: /switch/OunceCake/dump.log",MUTED);
+    } else {
+        round_rect(48,152,1184,128,24,view.screen==Finished&&!view.status?MINT:PINK);
+        const char *heading=view.screen==Status?view.heading:
+            view.status?"Copy stopped":view.active?"All packed!":"See you next slice!";
+        text(80,180,2,34,heading,INK);
+        text(80,238,1,69,view.screen==Status?"Cartridge reads only. All output stays on SD.":
+             view.status?"Partial files stay safe. Full error details are in dump.log.":
+             view.active?"Your little adventure is saved on SD.":"No dump was started.",MUTED);
+        round_rect(48,308,1184,284,24,PAPER);
+        text(72,330,1,30,"RUN NOTES",BERRY);
+        unsigned visible=view.log_count<LOG_LINES?view.log_count:LOG_LINES;
+        for(unsigned i=0;i<visible;++i)
+            text(72,366+(int)i*24,1,69,view.messages[(view.log_count-visible+i)%LOG_LINES],MUTED);
+        if(view.active)
+            text(48,636,1,54,view.destination,MUTED);
+        if(view.screen==Finished) button(&done,PINK);
+        text(48,686,1,74,"SD-only log: /switch/OunceCake/dump.log",MUTED);
+    }
+}
+
+static bool contains(const Button *b,int x,int y)
+{
+    return x>=b->x&&x<b->x+b->w&&y>=b->y&&y<b->y+b->h;
+}
+
+static UiAction hit(int x,int y)
+{
+    if(view.screen==Selection) {
+        const Button *buttons[]={&previous,&next,&start,&back};
+        for(unsigned i=0;i<sizeof(buttons)/sizeof(*buttons);++i)
+            if(contains(buttons[i],x,y)) return buttons[i]->action;
+    } else if(view.screen==Copying&&contains(&cancel,x,y)) return UiBack;
+    else if(view.screen==Finished&&contains(&done,x,y)) return UiBack;
+    return UiNone;
+}
+
+UiAction ui_touch(bool down,int x,int y)
+{
+    if(down) {
+        if(!view.touching) {
+            view.pressed=hit(x,y);
+            view.touch_screen=view.screen;
+        } else if(hit(x,y)!=view.pressed) view.pressed=UiNone;
+        view.touching=true;
+        return UiNone;
+    }
+    UiAction action=view.touching&&view.screen==view.touch_screen?view.pressed:UiNone;
+    view.touching=false;
+    view.pressed=UiNone;
+    return action;
+}
+
+void ui_message(const char *message)
+{
+    while(*message) {
+        const char *end=strchr(message,'\n');
+        size_t length=end?(size_t)(end-message):strlen(message);
+        if(length) {
+            char *line=view.messages[view.log_count++%LOG_LINES];
+            size_t used=length<69?length:69;
+            for(size_t i=0;i<used;++i) {
+                unsigned char c=(unsigned char)message[i];
+                line[i]=c>=32&&c<=126?(char)c:'?';
+            }
+            if(length>69) memcpy(line+66,"...",3);
+            line[used]=0;
+        }
+        if(!end) break;
+        message=end+1;
+    }
+}
+
 void ui_header(const char *status)
 {
-    printf("\x1b[2J\x1b[H\n"
-           PINK "   O u n c e C a k e                              .  *  .\n"
-           CREAM "   a little slice of your game card              .-~~~~~-.\n"
-           PINK "                                                 | o o o |\n"
-           MINT "   GAME CARD  --->  SD CARD                       |=======|\n"
-           CREAM "                                                '-------'\n\n"
-           PINK "   %s\n" RESET, status);
+    view.screen=Status;
+    snprintf(view.heading,sizeof(view.heading),"%s",status);
 }
 
-void ui_card(uint64_t id, uint32_t version, int selected, int count)
+void ui_card(uint64_t id,uint32_t version,int selected,int count)
 {
-    ui_header("pick a little adventure");
-    printf("\n" MINT "   +-- INSERTED GAME CARD ------------------------------------------------+\n\n"
-           CREAM "       Game %d of %d\n"
-           "       Title ID   %016" PRIx64 "\n"
-           "       Version    %" PRIu32 "\n\n"
-           MINT "   +----------------------------------------------------------------------+\n\n"
-           CREAM "   What goes in your box?\n"
-           MUTED "     RomFS: game assets       ExeFS: program files\n"
-           "     Base cartridge only; no updates, DLC, tickets, or keys.\n\n"
-           MINT "   Cartridge: read-only       Destination: SD card only\n\n"
-           PINK "   [Up / Down] Choose      [A] Start copying      [B] Back\n" RESET,
-           selected + 1, count, id, version);
+    view.screen=Selection;
+    view.id=id;
+    view.version=version;
+    view.selected=selected;
+    view.count=count;
 }
 
-static void draw_progress(bool finished)
+void ui_begin(const char *stage,const char *destination,uint64_t now_ns)
 {
-    uint64_t seconds = (view.now - view.started) / 1000000000ULL;
-    uint64_t bytes = view.previous_bytes + view.bytes;
-    double mib = bytes / (1024.0 * 1024.0);
-    double elapsed = (view.now - view.started) / 1000000000.0;
-    printf("\x1b[10;1H\x1b[2K" MINT "   %s\n\n", view.stage);
-    printf(MUTED "   %-12s %-14s %-12s %-12s %s\n",
-           "FILES COPIED", "MiB COPIED", "NOW MiB/s", "AVG MiB/s", "ELAPSED");
-    printf("\x1b[2K" CREAM "   %-12u %-14.1f %-12.2f %-12.2f %02" PRIu64 ":%02" PRIu64 ":%02" PRIu64 "\n\n"
-           PINK "   [", view.previous_files + view.files, mib, view.recent_rate,
-           elapsed > 0 ? mib / elapsed : 0.0,
-           seconds / 3600, seconds / 60 % 60, seconds % 60);
-    unsigned position = (unsigned)((view.now - view.started) / 250000000ULL % 112);
-    if (position > 56)
-        position = 112 - position;
-    for (unsigned i = 0; i < 60; ++i)
-        putchar(finished ? '-' : i >= position && i < position + 4 ? '=' : '.');
-    printf("]\n\x1b[2K" MUTED "   %s\n\n\x1b[2K" CREAM "   Last seen: %s\n\n"
-           MINT "   Freshly copied\n", finished ? "Copying has stopped." :
-           "Activity only - total size is unknown, so no pretend percentage.", view.current);
-    unsigned visible = view.recent_count < RECENT_FILES ? view.recent_count : RECENT_FILES;
-    for (unsigned i = 0; i < RECENT_FILES; ++i) {
-        printf("\x1b[2K" MUTED "     %s%s\n", i < visible ? "+ " : "",
-               i < visible ? view.recent[(view.recent_count - 1 - i) % RECENT_FILES] : "");
+    if(!view.active) {
+        view.started=now_ns;
+        view.sampled=now_ns;
     }
-    printf("\x1b[32;1H" RESET);
-    view.drawn = view.now;
+    view.previous_bytes+=view.bytes;
+    view.previous_files+=view.files;
+    view.bytes=0;
+    view.files=0;
+    view.now=view.drawn=now_ns;
+    view.stage=stage;
+    view.active=true;
+    view.screen=Copying;
+    view.current[0]=0;
+    snprintf(view.destination,sizeof(view.destination),"%s",destination);
 }
 
-void ui_begin(const char *stage, const char *destination, uint64_t now_ns)
+bool ui_progress(uint64_t bytes,unsigned files,const char *filename,uint64_t now_ns)
 {
-    if (!view.active) {
-        view.started = now_ns;
-        view.sampled = now_ns;
-    }
-    view.previous_bytes += view.bytes;
-    view.previous_files += view.files;
-    view.bytes = 0;
-    view.files = 0;
-    view.now = now_ns;
-    view.stage = stage;
-    view.active = true;
-    view.current[0] = 0;
-    ui_header("packing your little adventure...");
-    printf("\x1b[27;1H" MINT "   SD destination\n" MUTED "   %s\n"
-           "   Read-only cartridge / SD output / 2 GiB parts for files over 4 GiB\n"
-           PINK "   [B] Cancel - partial files stay on SD; no resume\n" RESET, destination);
-    draw_progress(false);
-}
-
-bool ui_progress(uint64_t bytes, unsigned files, const char *filename, uint64_t now_ns)
-{
-    bool completed = files > view.files;
-    bool redraw = now_ns - view.drawn >= 500000000ULL;
-    if (completed || redraw)
-        display_name(view.current, filename);
-    if (completed) {
-        strcpy(view.recent[view.recent_count % RECENT_FILES], view.current);
+    bool completed=files>view.files;
+    bool redraw=now_ns-view.drawn>=500000000ULL;
+    if(completed||redraw) display_name(view.current,filename);
+    if(completed) {
+        strcpy(view.recent[view.recent_count%RECENT_FILES],view.current);
         view.recent_count++;
     }
-    view.bytes = bytes;
-    view.files = files;
-    view.now = now_ns;
-    if (!redraw)
-        return false;
-    if (now_ns - view.sampled >= 1000000000ULL) {
-        uint64_t total = view.previous_bytes + bytes;
-        view.recent_rate = ((total - view.sampled_bytes) / (1024.0 * 1024.0)) /
-                           ((now_ns - view.sampled) / 1000000000.0);
-        view.sampled = now_ns;
-        view.sampled_bytes = total;
+    view.bytes=bytes;
+    view.files=files;
+    view.now=now_ns;
+    if(!redraw) return false;
+    if(now_ns-view.sampled>=1000000000ULL) {
+        uint64_t total=view.previous_bytes+bytes;
+        view.recent_rate=((total-view.sampled_bytes)/(1024.0*1024.0))/
+                         ((now_ns-view.sampled)/1000000000.0);
+        view.sampled=now_ns;
+        view.sampled_bytes=total;
     }
-    draw_progress(false);
+    view.drawn=now_ns;
     return true;
 }
 
 void ui_finish(int status)
 {
-    printf("\x1b[s");
-    if (view.active)
-        draw_progress(true);
-    printf("\x1b[8;1H\x1b[2K%s   %s" RESET "\x1b[u",
-           status ? PINK : MINT, status ? "copy stopped - details below" :
-           view.active ? "all packed! a sweet little success." : "see you next slice!");
+    view.screen=Finished;
+    view.status=status;
 }

@@ -3,6 +3,15 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#define UI_WIDTH 1280
+#define UI_HEIGHT 720
+
+typedef enum { UiNone, UiPrevious, UiNext, UiStart, UiBack } UiAction;
+
+void ui_set_font(const uint16_t *font);
+void ui_render(uint32_t *pixels, unsigned stride);
+UiAction ui_touch(bool down, int x, int y);
+void ui_message(const char *message);
 void ui_header(const char *status);
 void ui_card(uint64_t id, uint32_t version, int selected, int count);
 void ui_begin(const char *stage, const char *destination, uint64_t now_ns);

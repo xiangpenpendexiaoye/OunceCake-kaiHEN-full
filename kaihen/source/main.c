@@ -14,34 +14,57 @@
 #define LOG_PATH "sdmc:/switch/OunceCake/dump.log"
 
 static PadState pad;
+static Framebuffer framebuffer;
+
+static void present(void)
+{
+    u32 stride;
+    uint32_t *pixels = framebufferBegin(&framebuffer, &stride);
+    ui_render(pixels, stride / sizeof(*pixels));
+    framebufferEnd(&framebuffer);
+}
+
+static UiAction poll_touch(void)
+{
+    HidTouchScreenState state;
+    if (!hidGetTouchScreenStates(&state, 1))
+        return UiNone;
+    return ui_touch(state.count > 0, state.count > 0 ? (int)state.touches[0].x : 0,
+                    state.count > 0 ? (int)state.touches[0].y : 0);
+}
 
 static bool report_progress(uint64_t bytes, unsigned files, const char *filename)
 {
     if (ui_progress(bytes, files, filename, armTicksToNs(armGetSystemTick())))
-        consoleUpdate(NULL);
+        present();
     padUpdate(&pad);
-    return appletMainLoop() && !(padGetButtonsDown(&pad) & HidNpadButton_B);
+    UiAction touch = poll_touch();
+    return appletMainLoop() && !(padGetButtonsDown(&pad) & HidNpadButton_B) &&
+           touch != UiBack;
 }
 
 static bool select_game(const NcmContentMetaKey *keys, int count, int *selected)
 {
     while (appletMainLoop()) {
         ui_card(keys[*selected].id, keys[*selected].version, *selected, count);
-        consoleUpdate(NULL);
+        present();
         for (;;) {
             if (!appletMainLoop())
                 return false;
             padUpdate(&pad);
             u64 buttons = padGetButtonsDown(&pad);
-            if (buttons & HidNpadButton_B)
+            UiAction touch = poll_touch();
+            if ((buttons & HidNpadButton_B) || touch == UiBack)
                 return false;
-            if (buttons & HidNpadButton_A)
+            if ((buttons & HidNpadButton_A) || touch == UiStart)
                 return true;
-            if (buttons & (HidNpadButton_Up | HidNpadButton_Down)) {
-                *selected = (*selected + (buttons & HidNpadButton_Up ? count - 1 : 1)) % count;
+            if ((buttons & (HidNpadButton_Up | HidNpadButton_Down)) ||
+                touch == UiPrevious || touch == UiNext) {
+                bool previous = (buttons & HidNpadButton_Up) || touch == UiPrevious;
+                *selected = (*selected + (previous ? count - 1 : 1)) % count;
                 break;
             }
-            consoleUpdate(NULL);
+            svcSleepThread(16000000);
         }
     }
     return false;
@@ -105,9 +128,9 @@ static int run_dump(void)
         goto done;
     }
     ui_header("opening your game card...");
-    consoleUpdate(NULL);
+    present();
     if (!fsdevGetDeviceFileSystem("sdmc") && R_FAILED(fsdevMountSdmc())) {
-        puts("Could not mount SD card; cannot create run log");
+        dump_log("Could not mount SD card; cannot create run log\n");
         goto done;
     }
     if (make_directory("sdmc:/switch/OunceCake") || dump_log_open(LOG_PATH))
@@ -192,7 +215,7 @@ static int run_dump(void)
         goto done;
     ui_begin("01 / ROMFS - assets, sounds, and little worlds", title_dir,
              armTicksToNs(armGetSystemTick()));
-    consoleUpdate(NULL);
+    present();
     if (copy_tree("game:/", destination, report_progress))
         goto done;
     snprintf(destination, sizeof(destination), "%s/exefs", title_dir);
@@ -200,7 +223,7 @@ static int run_dump(void)
         goto done;
     ui_begin("02 / EXEFS - the program behind the adventure", title_dir,
              armTicksToNs(armGetSystemTick()));
-    consoleUpdate(NULL);
+    present();
     if (copy_tree("code:/", destination, report_progress))
         goto done;
     dump_log("Dump complete: %s\n", title_dir);
@@ -225,22 +248,47 @@ done:
 
 int main(void)
 {
-    consoleInit(NULL);
-    consoleDebugInit(debugDevice_CONSOLE);
     padConfigureInput(1, HidNpadStyleSet_NpadStandard);
     padInitializeDefault(&pad);
-    ui_header("looking for a little adventure...");
+    Result rc = nwindowSetDimensions(nwindowGetDefault(), UI_WIDTH, UI_HEIGHT);
+    if (R_SUCCEEDED(rc))
+        rc = framebufferCreate(&framebuffer, nwindowGetDefault(), UI_WIDTH, UI_HEIGHT,
+                               PIXEL_FORMAT_RGBA_8888, 2);
+    if (R_SUCCEEDED(rc)) {
+        rc = framebufferMakeLinear(&framebuffer);
+        if (R_FAILED(rc))
+            framebufferClose(&framebuffer);
+    }
+    if (R_FAILED(rc)) {
+        consoleInit(NULL);
+        printf("Could not start graphical UI: %08x\nPress B to exit.\n", rc);
+        while (appletMainLoop()) {
+            padUpdate(&pad);
+            if (padGetButtonsDown(&pad) & HidNpadButton_B)
+                break;
+            consoleUpdate(NULL);
+        }
+        consoleExit(NULL);
+        return 1;
+    }
+    ui_set_font(consoleGetDefault()->font.gfx);
+    dump_log_set_display(ui_message);
+    ui_header("Looking for your game card...");
+    rc = hidSetTouchScreenOutputRanges(UI_WIDTH, UI_HEIGHT);
+    hidInitializeTouchScreen();
+    if (R_FAILED(rc))
+        dump_log("Touchscreen setup: %08x. Controller buttons remain available.\n", rc);
+    present();
     int status = run_dump();
     ui_finish(status);
-    puts("\n[B] Back to homebrew menu");
-    puts("Selected-run log: " LOG_PATH);
-    consoleUpdate(NULL);
+    present();
     while (appletMainLoop()) {
         padUpdate(&pad);
-        if (padGetButtonsDown(&pad) & HidNpadButton_B)
+        if ((padGetButtonsDown(&pad) & HidNpadButton_B) || poll_touch() == UiBack)
             break;
-        consoleUpdate(NULL);
+        svcSleepThread(16000000);
     }
-    consoleExit(NULL);
+    dump_log_set_display(NULL);
+    framebufferClose(&framebuffer);
     return status;
 }
