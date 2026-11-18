@@ -1,6 +1,7 @@
 #include "card.h"
 #include "copy.h"
 #include "ui.h"
+#include "log.h"
 
 #include <errno.h>
 #include <inttypes.h>
@@ -10,6 +11,7 @@
 #include <sys/stat.h>
 
 #define OUTPUT_ROOT "sdmc:/switch/OunceCake/dumps"
+#define LOG_PATH "sdmc:/switch/OunceCake/dump.log"
 
 static PadState pad;
 
@@ -54,7 +56,8 @@ static int make_directory(const char *path)
         if (stat(path, &st) == 0 && S_ISDIR(st.st_mode))
             return 0;
     }
-    perror(path);
+    dump_log("Could not create directory '%s': %s (errno=%d)\n",
+             path, strerror(errno), errno);
     return -1;
 }
 
@@ -62,7 +65,7 @@ static int run_dump(void)
 {
     Result rc = ncmInitialize();
     if (R_FAILED(rc)) {
-        printf("Could not open content manager: %08x\n", rc);
+        dump_log("Could not open content manager: %08x\n", rc);
         return 1;
     }
     NcmContentMetaDatabase db = {0};
@@ -73,7 +76,7 @@ static int run_dump(void)
 
     rc = ncmOpenContentMetaDatabase(&db, NcmStorageId_GameCard);
     if (R_FAILED(rc)) {
-        printf("No readable game card metadata: %08x\n", rc);
+        dump_log("No readable game card metadata: %08x\n", rc);
         goto done;
     }
     db_open = true;
@@ -82,18 +85,18 @@ static int run_dump(void)
     rc = ncmContentMetaDatabaseList(&db, &total, &written, &first, 1,
             NcmContentMetaType_Application, 0, 0, UINT64_MAX, NcmContentInstallType_Full);
     if (R_FAILED(rc) || total < 1 || total > 1024) {
-        printf("No supported applications on this card: %08x (%d entries)\n", rc, total);
+        dump_log("No supported applications on this card: %08x (%d entries)\n", rc, total);
         goto done;
     }
     keys = calloc((size_t)total, sizeof(*keys));
     if (!keys) {
-        puts("Could not allocate game list");
+        dump_log("Could not allocate game list\n");
         goto done;
     }
     rc = ncmContentMetaDatabaseList(&db, &total, &written, keys, total,
             NcmContentMetaType_Application, 0, 0, UINT64_MAX, NcmContentInstallType_Full);
     if (R_FAILED(rc) || written != total) {
-        printf("Card changed while listing games: %08x\n", rc);
+        dump_log("Card changed while listing games: %08x\n", rc);
         goto done;
     }
     int selected = 0;
@@ -103,10 +106,20 @@ static int run_dump(void)
     }
     ui_header("opening your game card...");
     consoleUpdate(NULL);
+    if (!fsdevGetDeviceFileSystem("sdmc") && R_FAILED(fsdevMountSdmc())) {
+        puts("Could not mount SD card; cannot create run log");
+        goto done;
+    }
+    if (make_directory("sdmc:/switch/OunceCake") || dump_log_open(LOG_PATH))
+        goto done;
+    if (dump_log("\n=== OunceCake card dump: title=%016" PRIx64 " version=%u ===\n"
+                 "Read-only cartridge; SD output; 1 MiB sequential I/O.\n",
+                 keys[selected].id, keys[selected].version) != 0)
+        goto done;
 
     rc = ncmOpenContentStorage(&storage, NcmStorageId_GameCard);
     if (R_FAILED(rc)) {
-        printf("Could not read inserted card content: %08x\n", rc);
+        dump_log("Could not read inserted card content: %08x\n", rc);
         goto done;
     }
     storage_open = true;
@@ -114,14 +127,14 @@ static int run_dump(void)
     int programs = 0;
     for (s32 at = 0; ;) {
         if (at >= 256) {
-            puts("Card contains too many content records");
+            dump_log("Card contains too many content records\n");
             goto done;
         }
         NcmContentInfo info[16];
         s32 count = 0;
         rc = ncmContentMetaDatabaseListContentInfo(&db, &count, info, 16, &keys[selected], at);
         if (R_FAILED(rc) || count < 0 || count > 16) {
-            printf("Could not list game content: %08x\n", rc);
+            dump_log("Could not list game content: %08x\n", rc);
             goto done;
         }
         for (s32 i = 0; i < count; ++i) {
@@ -136,61 +149,61 @@ static int run_dump(void)
     }
     // shortcut: multi-program cards need per-program selection; stop rather than dump only part of a game.
     if (programs != 1) {
-        printf("Expected one program on this card, found %d\n", programs);
+        dump_log("Expected one program on this card, found %d\n", programs);
         goto done;
     }
     char content_path[FS_MAX_PATH] = {0};
     rc = ncmContentStorageGetPath(&storage, content_path, sizeof(content_path), &program.content_id);
     if (R_FAILED(rc) || !memchr(content_path, 0, sizeof(content_path))) {
-        printf("Could not resolve cartridge program: %08x\n", rc);
+        dump_log("Could not resolve cartridge program: %08x\n", rc);
         goto done;
     }
     FsContentAttributes attributes = program.attr & 0xf;
     u64 program_id = 0;
     rc = fsGetProgramId(&program_id, content_path, attributes);
     if (R_FAILED(rc)) {
-        printf("Could not identify cartridge program: %08x\n", rc);
+        dump_log("Could not identify cartridge program: %08x\n", rc);
         goto done;
     }
     rc = card_mount_romfs(content_path, attributes);
     if (R_FAILED(rc)) {
-        printf("Could not mount cartridge RomFS: %08x\n", rc);
+        dump_log("Could not mount cartridge RomFS: %08x\n", rc);
         goto done;
     }
     romfs_open = true;
     rc = card_mount_exefs(program_id, content_path, attributes);
     if (R_FAILED(rc)) {
-        printf("Could not mount cartridge ExeFS: %08x\n", rc);
+        dump_log("Could not mount cartridge ExeFS: %08x\n", rc);
         goto done;
     }
     exefs_open = true;
 
-    if (!fsdevGetDeviceFileSystem("sdmc") && R_FAILED(fsdevMountSdmc())) {
-        puts("Could not mount SD card");
+    if (make_directory(OUTPUT_ROOT))
         goto done;
-    }
-    if (make_directory("sdmc:/switch/OunceCake") || make_directory(OUTPUT_ROOT))
-        goto done;
-    char title_dir[sizeof(OUTPUT_ROOT) + 1 + 16];
-    snprintf(title_dir, sizeof(title_dir), OUTPUT_ROOT "/%016" PRIx64, keys[selected].id);
-    if (mkdir(title_dir, 0777) != 0) {
-        printf("Refusing to overwrite existing dump: %s\n", title_dir);
+    char title_dir[sizeof(OUTPUT_ROOT) + 1 + 16 + 1 + 10];
+    if (create_dump_directory(OUTPUT_ROOT, keys[selected].id, title_dir, sizeof(title_dir))) {
+        dump_log("Could not create fresh dump directory: %s (errno=%d)\n",
+                 strerror(errno), errno);
         goto done;
     }
     char destination[sizeof(title_dir) + 8];
     snprintf(destination, sizeof(destination), "%s/romfs", title_dir);
+    if (dump_log("Dumping RomFS -> %s\n", destination) != 0)
+        goto done;
     ui_begin("01 / ROMFS - assets, sounds, and little worlds", title_dir,
              armTicksToNs(armGetSystemTick()));
     consoleUpdate(NULL);
     if (copy_tree("game:/", destination, report_progress))
         goto done;
     snprintf(destination, sizeof(destination), "%s/exefs", title_dir);
+    if (dump_log("Dumping ExeFS -> %s\n", destination) != 0)
+        goto done;
     ui_begin("02 / EXEFS - the program behind the adventure", title_dir,
              armTicksToNs(armGetSystemTick()));
     consoleUpdate(NULL);
     if (copy_tree("code:/", destination, report_progress))
         goto done;
-    printf("Dump complete: %s\n", title_dir);
+    dump_log("Dump complete: %s\n", title_dir);
     status = 0;
 
 done:
@@ -205,7 +218,8 @@ done:
     free(keys);
     ncmExit();
     if (status)
-        puts("Dump incomplete. Existing output is never overwritten.");
+        dump_log("Dump incomplete. Existing output is never overwritten.\n");
+    dump_log_close();
     return status;
 }
 
@@ -219,6 +233,7 @@ int main(void)
     int status = run_dump();
     ui_finish(status);
     puts("\n[B] Back to homebrew menu");
+    puts("Selected-run log: " LOG_PATH);
     consoleUpdate(NULL);
     while (appletMainLoop()) {
         padUpdate(&pad);

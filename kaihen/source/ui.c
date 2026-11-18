@@ -17,6 +17,8 @@ static struct {
     bool active;
     const char *stage;
     uint64_t started, now, drawn, bytes, previous_bytes;
+    uint64_t sampled, sampled_bytes;
+    double recent_rate;
     unsigned files, previous_files, recent_count;
     char current[NAME_WIDTH + 1];
     char recent[RECENT_FILES][NAME_WIDTH + 1];
@@ -71,10 +73,11 @@ static void draw_progress(bool finished)
     uint64_t bytes = view.previous_bytes + view.bytes;
     double mib = bytes / (1024.0 * 1024.0);
     double elapsed = (view.now - view.started) / 1000000000.0;
-    printf("\x1b[10;1H\x1b[2K" MINT "   %s\n\n"
-           MUTED "   FILES COPIED       MiB COPIED         AVG MiB/s         ELAPSED\n"
-           "\x1b[2K" CREAM "   %-18u %-18.1f %-17.2f %02" PRIu64 ":%02" PRIu64 ":%02" PRIu64 "\n\n"
-           PINK "   [", view.stage, view.previous_files + view.files, mib,
+    printf("\x1b[10;1H\x1b[2K" MINT "   %s\n\n", view.stage);
+    printf(MUTED "   %-12s %-14s %-12s %-12s %s\n",
+           "FILES COPIED", "MiB COPIED", "NOW MiB/s", "AVG MiB/s", "ELAPSED");
+    printf("\x1b[2K" CREAM "   %-12u %-14.1f %-12.2f %-12.2f %02" PRIu64 ":%02" PRIu64 ":%02" PRIu64 "\n\n"
+           PINK "   [", view.previous_files + view.files, mib, view.recent_rate,
            elapsed > 0 ? mib / elapsed : 0.0,
            seconds / 3600, seconds / 60 % 60, seconds % 60);
     unsigned position = (unsigned)((view.now - view.started) / 250000000ULL % 112);
@@ -96,8 +99,10 @@ static void draw_progress(bool finished)
 
 void ui_begin(const char *stage, const char *destination, uint64_t now_ns)
 {
-    if (!view.active)
+    if (!view.active) {
         view.started = now_ns;
+        view.sampled = now_ns;
+    }
     view.previous_bytes += view.bytes;
     view.previous_files += view.files;
     view.bytes = 0;
@@ -128,6 +133,13 @@ bool ui_progress(uint64_t bytes, unsigned files, const char *filename, uint64_t 
     view.now = now_ns;
     if (!redraw)
         return false;
+    if (now_ns - view.sampled >= 1000000000ULL) {
+        uint64_t total = view.previous_bytes + bytes;
+        view.recent_rate = ((total - view.sampled_bytes) / (1024.0 * 1024.0)) /
+                           ((now_ns - view.sampled) / 1000000000.0);
+        view.sampled = now_ns;
+        view.sampled_bytes = total;
+    }
     draw_progress(false);
     return true;
 }

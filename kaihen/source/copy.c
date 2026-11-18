@@ -1,8 +1,11 @@
 #include "copy.h"
+#include "log.h"
 
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <inttypes.h>
+#include <limits.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -19,7 +22,7 @@
 #endif
 
 
-static unsigned char buffer[64 * 1024];
+static _Alignas(0x1000) unsigned char buffer[1024 * 1024];
 
 typedef struct {
     uint64_t bytes;
@@ -27,13 +30,21 @@ typedef struct {
     bool (*progress)(uint64_t, unsigned, const char *);
 } CopyState;
 
+static int copy_error(const char *operation, const char *source,
+                      const char *destination, uint64_t offset, int error)
+{
+    dump_log("COPY ERROR: %s\nerrno=%d (%s)\nsource=%s\ndestination=%s\n"
+             "file_offset=%" PRIu64 "\n", operation, error, strerror(error),
+             source, destination, offset);
+    errno = error;
+    return -1;
+}
+
 static int copy_file(const char *source, const char *destination, uint64_t size, CopyState *state)
 {
-    FILE *in = fopen(source, "rb");
-    if (!in) {
-        perror(source);
-        return -1;
-    }
+    int in = open(source, O_RDONLY);
+    if (in < 0)
+        return copy_error("open source", source, destination, 0, errno);
     bool split = size > FAT32_MAX_FILE;
     uint64_t left = size;
     unsigned part = 0;
@@ -44,79 +55,70 @@ static int copy_file(const char *source, const char *destination, uint64_t size,
         if (split) {
             int length = snprintf(part_path, sizeof(part_path), "%s.part%06u", destination, part++);
             if (length < 0 || (size_t)length >= sizeof(part_path)) {
-                fprintf(stderr, "Split file path exceeds FS_MAX_PATH: %s\n", destination);
-                failed = 1;
+                failed = copy_error("split path too long", source, destination,
+                                    size - left, ENAMETOOLONG);
                 break;
             }
             output = part_path;
         }
-        int fd = open(output, O_WRONLY | O_CREAT | O_EXCL, 0666);
-        if (fd < 0) {
-            perror(output);
-            failed = 1;
-            break;
-        }
-        FILE *out = fdopen(fd, "wb");
-        if (!out) {
-            perror(output);
-            close(fd);
-            failed = 1;
+        int out = open(output, O_WRONLY | O_CREAT | O_EXCL, 0666);
+        if (out < 0) {
+            failed = copy_error("create output", source, output, size - left, errno);
             break;
         }
         uint64_t part_left = split && left > PART_BYTES ? PART_BYTES : left;
         while (part_left && !failed) {
             size_t wanted = part_left < sizeof(buffer) ? (size_t)part_left : sizeof(buffer);
-            size_t count = fread(buffer, 1, wanted, in);
-            if (!count) {
-                fprintf(stderr, "Unexpected end of game file: %s\n", source);
-                if (ferror(in))
-                    perror(source);
-                failed = 1;
+            ssize_t count = read(in, buffer, wanted);
+            if (count < 0 && errno == EINTR)
+                continue;
+            if (count <= 0) {
+                failed = copy_error(count ? "read source" : "unexpected end of source",
+                                    source, output, size - left, count ? errno : EIO);
                 break;
             }
-            if (fwrite(buffer, 1, count, out) != count) {
-                perror(output);
-                failed = 1;
-                break;
+            size_t written = 0;
+            while (written < (size_t)count) {
+                ssize_t n = write(out, buffer + written, (size_t)count - written);
+                if (n < 0 && errno == EINTR)
+                    continue;
+                if (n <= 0) {
+                    failed = copy_error("write output", source, output,
+                                        size - left + written, n ? errno : EIO);
+                    break;
+                }
+                written += (size_t)n;
+                state->bytes += (uint64_t)n;
             }
-            part_left -= count;
-            left -= count;
-            state->bytes += count;
+            if (failed)
+                break;
+            part_left -= (uint64_t)count;
+            left -= (uint64_t)count;
             if (state->progress && (state->bytes / (1024 * 1024) !=
-                                    (state->bytes - count) / (1024 * 1024)) &&
-                !state->progress(state->bytes, state->files, source)) {
-                fprintf(stderr, "Dump cancelled\n");
-                failed = 1;
-            }
+                                    (state->bytes - (uint64_t)count) / (1024 * 1024)) &&
+                !state->progress(state->bytes, state->files, source))
+                failed = copy_error("cancelled", source, output, size - left, ECANCELED);
         }
-        if (fclose(out) != 0) {
-            perror(output);
-            failed = 1;
-        }
+        if (close(out) != 0 && !failed)
+            failed = copy_error("close output", source, output, size - left, errno);
     } while (left && !failed);
-    if (fclose(in) != 0) {
-        perror(source);
-        failed = 1;
-    }
+    if (close(in) != 0 && !failed)
+        failed = copy_error("close source", source, destination, size - left, errno);
     if (!failed) {
         state->files++;
         if (state->progress && !state->progress(state->bytes, state->files, source))
-            failed = 1;
+            failed = copy_error("cancelled", source, destination, size, ECANCELED);
     }
     return failed ? -1 : 0;
 }
 
 static int copy_directory(char *source, char *destination, CopyState *state)
 {
-    if (mkdir(destination, 0777) != 0) {
-        perror(destination);
-        return -1;
-    }
+    if (mkdir(destination, 0777) != 0)
+        return copy_error("create directory", source, destination, 0, errno);
     DIR *dir = opendir(source);
-    if (!dir) {
-        perror(source);
-        return -1;
-    }
+    if (!dir)
+        return copy_error("open directory", source, destination, 0, errno);
     int failed = 0;
     struct dirent *entry;
     errno = 0;
@@ -127,7 +129,8 @@ static int copy_directory(char *source, char *destination, CopyState *state)
             continue;
         }
         if (strchr(name, '/') || strchr(name, '\\') || strchr(name, ':')) {
-            fprintf(stderr, "Unsafe game path: %s\n", name);
+            dump_log("Invalid game entry '%s' in '%s'\n", name, source);
+            copy_error("unsafe game name", source, destination, 0, EINVAL);
             failed = 1;
             break;
         }
@@ -137,19 +140,23 @@ static int copy_directory(char *source, char *destination, CopyState *state)
         int b = snprintf(destination + destination_len, PATH_LIMIT - destination_len, "/%s", name);
         if (a < 0 || b < 0 || (size_t)a >= PATH_LIMIT - source_len ||
             (size_t)b >= PATH_LIMIT - destination_len) {
-            fprintf(stderr, "Game path exceeds FS_MAX_PATH\n");
+            source[source_len] = 0;
+            destination[destination_len] = 0;
+            dump_log("Game path too long: %s/%s -> %s/%s\n",
+                     source, name, destination, name);
+            copy_error("path too long", source, destination, 0, ENAMETOOLONG);
             failed = 1;
         } else {
             struct stat st;
             if (stat(source, &st) != 0) {
-                perror(source);
+                copy_error("stat source", source, destination, 0, errno);
                 failed = 1;
             } else if (S_ISDIR(st.st_mode)) {
                 failed = copy_directory(source, destination, state);
             } else if (S_ISREG(st.st_mode) && st.st_size >= 0) {
                 failed = copy_file(source, destination, (uint64_t)st.st_size, state);
             } else {
-                fprintf(stderr, "Unsupported game entry: %s\n", source);
+                copy_error("unsupported game entry", source, destination, 0, EINVAL);
                 failed = 1;
             }
         }
@@ -160,11 +167,11 @@ static int copy_directory(char *source, char *destination, CopyState *state)
         errno = 0;
     }
     if (!failed && errno) {
-        perror(source);
+        copy_error("read directory", source, destination, 0, errno);
         failed = 1;
     }
-    if (closedir(dir) != 0) {
-        perror(source);
+    if (closedir(dir) != 0 && !failed) {
+        copy_error("close directory", source, destination, 0, errno);
         failed = 1;
     }
     return failed ? -1 : 0;
@@ -173,12 +180,32 @@ static int copy_directory(char *source, char *destination, CopyState *state)
 int copy_tree(const char *source, const char *destination,
               bool (*progress)(uint64_t, unsigned, const char *))
 {
-    if (!source || !destination || strlen(source) >= PATH_LIMIT ||
-        strlen(destination) >= PATH_LIMIT)
+    if (!source || !destination) {
+        errno = EINVAL;
         return -1;
+    }
+    if (strlen(source) >= PATH_LIMIT || strlen(destination) >= PATH_LIMIT)
+        return copy_error("path too long", source, destination, 0, ENAMETOOLONG);
     char in[PATH_LIMIT], out[PATH_LIMIT];
     strcpy(in, source);
     strcpy(out, destination);
     CopyState state = { .progress = progress };
     return copy_directory(in, out, &state);
+}
+
+int create_dump_directory(const char *root, uint64_t id, char *path, size_t size)
+{
+    for (unsigned attempt = 0; ; ++attempt) {
+        int n = attempt
+            ? snprintf(path, size, "%s/%016" PRIx64 "-%03u", root, id, attempt)
+            : snprintf(path, size, "%s/%016" PRIx64, root, id);
+        if (n < 0 || (size_t)n >= size) {
+            errno = ENAMETOOLONG;
+            return -1;
+        }
+        if (mkdir(path, 0777) == 0)
+            return 0;
+        if (errno != EEXIST || attempt == UINT_MAX)
+            return -1;
+    }
 }

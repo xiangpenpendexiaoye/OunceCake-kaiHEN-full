@@ -19,20 +19,30 @@ Build with `DEVKITPRO=/path/to/devkitpro make -C kaihen`, then copy
 Insert your game card and launch it through kaiHEN's hbmenu. Use Up/Down to
 select a game, A to confirm, B to cancel. The files go to
 `sdmc:/switch/OunceCake/dumps/<application-id>/{romfs,exefs}/`.
+If that title directory already exists, a new `-001`, `-002`, ... directory is
+created instead. Existing files and partial dumps are never modified or resumed.
 The ExeFS mount uses kaiHEN's loader-root handoff rather than requiring an
 `fsp-ldr` service override.
 This requires kaiHEN 20261117b or newer (HEN protocol 7); older builds
 cannot open cartridge ExeFS and stop before creating a dump.
 
-The pastel console dashboard shows total files, MiB copied, average throughput,
-elapsed time, the last seen filename, and the four most recently completed files.
+The pastel console dashboard shows total files, MiB copied, recent and average
+throughput, elapsed time, the last seen filename, and four recently completed files.
 Its animated bar indicates activity, not percentage: no extra cartridge scan is
-performed to calculate a total. Copying, output paths, and cancellation are unchanged.
+performed to calculate a total. Bulk copying uses a page-aligned 1 MiB buffer and
+direct sequential I/O; it handles short writes without concurrent SD transfers.
 Long filenames are shortened only on screen to fit the 80-column console.
 
-Existing title directories are never overwritten. If a copy fails or is
-cancelled, its **partial output remains**; move or remove it before trying
-again. Files over FAT32's 4 GiB limit are split into numbered 2 GiB
+After confirming a game with A, run diagnostics are appended to
+`sdmc:/switch/OunceCake/dump.log`. Each entry is flushed and synced; copy failures
+include the operation, full source and destination paths, errno, and byte offset.
+Only stage changes and errors are logged, not every file. If the SD is full or
+unwritable, logging may also fail; the error remains on screen. Initialization
+errors before selecting a game are screen-only.
+
+If a copy fails or is cancelled, its **partial output remains**; a retry uses a
+fresh numbered directory and requires enough free space for another whole dump.
+Files over FAT32's 4 GiB limit are split into numbered 2 GiB
 `filename.part000000`, `filename.part000001`, ... files. After copying all
 parts to a PC, join them in order with `cat filename.part* > filename`.
 This version stops on paths the Switch SD filesystem cannot represent or on

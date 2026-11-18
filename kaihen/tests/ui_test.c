@@ -76,10 +76,10 @@ int main(int argc, char **argv)
             last = next++;
         assert(last);
         unsigned files, hours, minutes, seconds;
-        double mib, rate;
-        assert(sscanf(strchr(last, '\n') + 1, "%u %lf %lf %u:%u:%u",
-                      &files, &mib, &rate, &hours, &minutes, &seconds) == 6);
-        assert(files == 5 && mib == 8.0 && rate == 2.0);
+        double mib, recent, average;
+        assert(sscanf(strchr(last, '\n') + 1, "%u %lf %lf %lf %u:%u:%u",
+                      &files, &mib, &recent, &average, &hours, &minutes, &seconds) == 7);
+        assert(files == 5 && mib == 8.0 && recent == 1.0 && average == 2.0);
         assert(hours == 0 && minutes == 0 && seconds == 4);
         assert(strstr(plain, "game:/empty.bin"));
         assert(strstr(plain, "?[2J?end"));
