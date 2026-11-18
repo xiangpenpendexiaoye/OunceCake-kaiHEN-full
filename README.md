@@ -18,8 +18,10 @@ Build with `DEVKITPRO=/path/to/devkitpro make -C kaihen`, then copy
 `kaihen/ouncecake-card.nro` to `sdmc:/switch/ouncecake-card.nro`.
 Insert your game card and launch it through kaiHEN's hbmenu. Tap Prev/Next and
 Start Dump on the touchscreen, or use Up/Down and A. Cancel/Back also works with B.
-The files go to
-`sdmc:/switch/OunceCake/dumps/<application-id>/{romfs,exefs}/`.
+Output is streamed into uncompressed TAR archives under
+`sdmc:/switch/OunceCake/dumps/<application-id>/`:
+`romfs.tar.part000000`, `romfs.tar.part000001`, ... and
+`exefs.tar.part000000`, ... . Each part is at most 2 GiB, even on exFAT.
 If that title directory already exists, a new `-001`, `-002`, ... directory is
 created instead. Existing files and partial dumps are never modified or resumed.
 The ExeFS mount uses kaiHEN's loader-root handoff rather than requiring an
@@ -28,30 +30,44 @@ This requires kaiHEN 20261117b or newer (HEN protocol 7); older builds
 cannot open cartridge ExeFS and stop before creating a dump.
 
 The graphical touchscreen UI draws pastel panels, a cake illustration, large
-touch buttons, total files, MiB copied, recent and average throughput, elapsed time,
+touch buttons, total files, MiB packed, recent and average throughput, elapsed time,
 and recent filenames. Buttons activate on release; dragging off cancels a tap,
 and a held touch cannot carry an action across screens. Controller input remains
 available. Error notes stay on the result screen, with full details in the SD log.
 The animated bar indicates activity, not percentage: no extra cartridge scan is
-performed to calculate a total. Bulk copying uses a page-aligned 1 MiB buffer and
-direct sequential I/O; it handles short writes without concurrent SD transfers.
-Long filenames are shortened only on screen, not renamed in the dump.
+performed to calculate a total. Packing uses a page-aligned 1 MiB read buffer and
+libarchive's fixed 1 MiB output buffer to combine small files into sequential SD
+writes, without concurrent transfers or compression. Memory does not grow with
+the dump. Counters measure file payload accepted by the archive writer; up to
+1 MiB may still be buffered until the writer flushes. Long filenames are shortened
+only on screen; TAR paths and filenames are preserved.
 
 After confirming a game, run diagnostics are appended to
-`sdmc:/switch/OunceCake/dump.log`. Each entry is flushed and synced; copy failures
-include the operation, full source and destination paths, errno, and byte offset.
+`sdmc:/switch/OunceCake/dump.log`. Each entry is flushed and synced; failures
+include the operation, source being processed, actual output part, errno, source
+offset, and archive-stream offset. Buffered output errors may concern earlier
+data in the same archive block, not exactly the current source offset.
 Only stage changes and errors are logged, not every file. If the SD is full or
 unwritable, logging may also fail; the error remains on screen. Initialization
 errors before selecting a game are screen-only.
 
 If a copy fails or is cancelled, its **partial output remains**; a retry uses a
 fresh numbered directory and requires enough free space for another whole dump.
-Files over FAT32's 4 GiB limit are split into numbered 2 GiB
-`filename.part000000`, `filename.part000001`, ... files. After copying all
-parts to a PC, join them in order with `cat filename.part* > filename`.
-This version stops on paths the Switch SD filesystem cannot represent or on
-RomFS entry names longer than libounce's 255-byte directory enumeration limit;
-it leaves partial output instead of silently skipping files.
+TAR avoids FAT32's per-directory entry limit as well as its 4 GiB file limit.
+Every part is a consecutive slice of one archive, not independently extractable.
+After copying **all** parts to a PC, run this inside the dump directory:
+
+```sh
+mkdir -p romfs exefs
+cat romfs.tar.part* | tar -xf - -C romfs
+cat exefs.tar.part* | tar -xf - -C exefs
+```
+
+Extract onto the PC's filesystem, **not back onto the FAT32 SD card**: the
+original dense directories may not fit there. No extra joined archive is needed.
+Empty directories, long paths, UTF-8 names, and files over 8 GiB use PAX TAR.
+The cartridge interface still limits full source paths to 0x301 bytes and names
+to 255 bytes; unrepresentable paths stop the dump rather than being skipped.
 Keep the dumped, unencrypted game files private.
 
 ## Standalone SD FTP recovery

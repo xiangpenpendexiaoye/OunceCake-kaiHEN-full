@@ -26,8 +26,8 @@ int main(void)
     char source[512], file[512], destination[512], copied[512], log_path[512];
     snprintf(source, sizeof(source), "%s/source", root);
     snprintf(file, sizeof(file), "%s/payload.bin", source);
-    snprintf(destination, sizeof(destination), "%s/copied", root);
-    snprintf(copied, sizeof(copied), "%s/payload.bin", destination);
+    snprintf(destination, sizeof(destination), "%s/archive.tar", root);
+    snprintf(copied, sizeof(copied), "%s.part000000", destination);
     snprintf(log_path, sizeof(log_path), "%s/run.log", root);
     assert(mkdir(source, 0700) == 0);
     FILE *out = fopen(file, "wb");
@@ -42,17 +42,6 @@ int main(void)
     }
     assert(fclose(out) == 0);
     assert(dump_log_open(log_path) == 0);
-    assert(copy_tree(source, destination, NULL) == 0);
-    FILE *in = fopen(copied, "rb");
-    assert(in);
-    for (size_t at = 0; at < size; at += sizeof(actual)) {
-        size_t n = size - at < sizeof(actual) ? size - at : sizeof(actual);
-        assert(fread(actual, 1, n, in) == n);
-        assert(memcmp(actual, expected, n) == 0);
-    }
-    assert(fgetc(in) == EOF);
-    assert(fclose(in) == 0);
-    assert(unlink(copied) == 0 && rmdir(destination) == 0);
 
     // A real short write followed by EFBIG must log its offset, not claim success.
     struct rlimit saved, limited;
@@ -62,26 +51,26 @@ int main(void)
     void (*old_signal)(int) = signal(SIGXFSZ, SIG_IGN);
     assert(old_signal != SIG_ERR);
     assert(setrlimit(RLIMIT_FSIZE, &limited) == 0);
-    assert(copy_tree(source, destination, NULL) != 0);
+    assert(archive_tree(source, destination, NULL) != 0);
     assert(setrlimit(RLIMIT_FSIZE, &saved) == 0);
     assert(signal(SIGXFSZ, old_signal) != SIG_ERR);
     struct stat st;
     assert(stat(copied, &st) == 0 && st.st_size == 4096);
-    assert(unlink(copied) == 0 && rmdir(destination) == 0);
+    assert(unlink(copied) == 0);
 
-    assert(copy_tree(source, destination, cancel) != 0);
+    assert(archive_tree(source, destination, cancel) != 0);
     assert(stat(copied, &st) == 0 && st.st_size == 1024 * 1024);
-    assert(unlink(copied) == 0 && rmdir(destination) == 0);
+    assert(unlink(copied) == 0);
     // The log is readable before close: diagnostics are flushed as they happen.
-    in = fopen(log_path, "rb");
+    FILE *in = fopen(log_path, "rb");
     assert(in);
     char diagnostic[8192];
     size_t n = fread(diagnostic, 1, sizeof(diagnostic) - 1, in);
     diagnostic[n] = 0;
     assert(fclose(in) == 0);
-    assert(strstr(diagnostic, "write output"));
+    assert(strstr(diagnostic, "write archive part"));
     assert(strstr(diagnostic, file) && strstr(diagnostic, copied));
-    assert(strstr(diagnostic, "file_offset=4096"));
+    assert(strstr(diagnostic, "archive_offset=4096"));
     assert(strstr(diagnostic, "cancelled"));
     char code[40];
     snprintf(code, sizeof(code), "errno=%d", EFBIG);

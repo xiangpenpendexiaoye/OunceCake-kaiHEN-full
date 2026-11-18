@@ -136,7 +136,7 @@ static int run_dump(void)
     if (make_directory("sdmc:/switch/OunceCake") || dump_log_open(LOG_PATH))
         goto done;
     if (dump_log("\n=== OunceCake card dump: title=%016" PRIx64 " version=%u ===\n"
-                 "Read-only cartridge; SD output; 1 MiB sequential I/O.\n",
+                 "Read-only cartridge; SD output; uncompressed TAR; 2 GiB parts; 1 MiB I/O.\n",
                  keys[selected].id, keys[selected].version) != 0)
         goto done;
 
@@ -209,22 +209,22 @@ static int run_dump(void)
                  strerror(errno), errno);
         goto done;
     }
-    char destination[sizeof(title_dir) + 8];
-    snprintf(destination, sizeof(destination), "%s/romfs", title_dir);
-    if (dump_log("Dumping RomFS -> %s\n", destination) != 0)
+    char destination[sizeof(title_dir) + 12];
+    snprintf(destination, sizeof(destination), "%s/romfs.tar", title_dir);
+    if (dump_log("Packing RomFS -> %s.part000000 (2 GiB TAR parts)\n", destination) != 0)
         goto done;
-    ui_begin("01 / ROMFS - assets, sounds, and little worlds", title_dir,
+    ui_begin("01 / ROMFS - packing assets into TAR parts", title_dir,
              armTicksToNs(armGetSystemTick()));
     present();
-    if (copy_tree("game:/", destination, report_progress))
+    if (archive_tree("game:/", destination, report_progress))
         goto done;
-    snprintf(destination, sizeof(destination), "%s/exefs", title_dir);
-    if (dump_log("Dumping ExeFS -> %s\n", destination) != 0)
+    snprintf(destination, sizeof(destination), "%s/exefs.tar", title_dir);
+    if (dump_log("Packing ExeFS -> %s.part000000 (2 GiB TAR parts)\n", destination) != 0)
         goto done;
-    ui_begin("02 / EXEFS - the program behind the adventure", title_dir,
+    ui_begin("02 / EXEFS - packing program files into TAR parts", title_dir,
              armTicksToNs(armGetSystemTick()));
     present();
-    if (copy_tree("code:/", destination, report_progress))
+    if (archive_tree("code:/", destination, report_progress))
         goto done;
     dump_log("Dump complete: %s\n", title_dir);
     status = 0;

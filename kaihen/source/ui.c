@@ -156,7 +156,7 @@ void ui_render(uint32_t *pixels, unsigned stride)
         text(80,270,2,20,value,INK);
         snprintf(value,sizeof(value),"Version %" PRIu32,view.version);
         text(80,330,1,42,value,MUTED);
-        text(80,396,1,65,"Base RomFS + ExeFS. No updates, DLC, tickets, or keys.",MUTED);
+        text(80,396,1,65,"2 GiB TAR parts: RomFS + ExeFS. Extract on your PC.",MUTED);
         button(&previous,MINT);
         button(&next,MINT);
         round_rect(48,480,768,116,20,MINT);
@@ -172,9 +172,9 @@ void ui_render(uint32_t *pixels, unsigned stride)
         double elapsed = (view.now-view.started)/1000000000.0;
         double mib = (view.previous_bytes+view.bytes)/(1024.0*1024.0);
         snprintf(value,sizeof(value),"%u",view.previous_files+view.files);
-        metric(48,"FILES COPIED",value,"little pieces");
+        metric(48,"FILES PACKED",value,"little pieces");
         snprintf(value,sizeof(value),"%.1f",mib);
-        metric(352,"MiB COPIED",value,"saved to SD");
+        metric(352,"MiB PACKED",value,"uncompressed");
         snprintf(value,sizeof(value),"%.2f",view.recent_rate);
         snprintf(detail,sizeof(detail),"avg %.2f MiB/s",elapsed>0?mib/elapsed:0.0);
         metric(656,"NOW MiB/s",value,detail);
@@ -190,7 +190,7 @@ void ui_render(uint32_t *pixels, unsigned stride)
         text(64,492,1,8,"File",BERRY);
         text(160,492,1,66,view.current,MUTED);
         round_rect(48,544,952,116,20,PAPER);
-        text(68,554,1,40,"FRESHLY COPIED",BERRY);
+        text(68,554,1,40,"FRESHLY PACKED",BERRY);
         unsigned visible=view.recent_count<RECENT_FILES?view.recent_count:RECENT_FILES;
         for(unsigned i=0;i<visible;++i)
             text(68,578+(int)i*20,1,56,view.recent[(view.recent_count-1-i)%RECENT_FILES],MUTED);
@@ -204,7 +204,7 @@ void ui_render(uint32_t *pixels, unsigned stride)
         text(80,180,2,34,heading,INK);
         text(80,238,1,69,view.screen==Status?"Cartridge reads only. All output stays on SD.":
              view.status?"Partial files stay safe. Full error details are in dump.log.":
-             view.active?"Your little adventure is saved on SD.":"No dump was started.",MUTED);
+             view.active?"Join the TAR parts and extract them on your PC.":"No dump was started.",MUTED);
         round_rect(48,308,1184,284,24,PAPER);
         text(72,330,1,30,"RUN NOTES",BERRY);
         unsigned visible=view.log_count<LOG_LINES?view.log_count:LOG_LINES;
