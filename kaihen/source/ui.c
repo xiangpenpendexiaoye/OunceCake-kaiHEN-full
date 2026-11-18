@@ -9,7 +9,8 @@
 #define CREAM "\x1b[97m"
 #define MUTED "\x1b[37m"
 #define RESET "\x1b[0m"
-#define NAME_WIDTH 88
+// Leave room for the label and margins in libounce's 80-column console.
+#define NAME_WIDTH 63
 #define RECENT_FILES 4
 
 static struct {
@@ -51,11 +52,11 @@ void ui_header(const char *status)
 void ui_card(uint64_t id, uint32_t version, int selected, int count)
 {
     ui_header("pick a little adventure");
-    printf("\n" MINT "   +-- INSERTED GAME CARD --------------------------------------------------------+\n\n"
+    printf("\n" MINT "   +-- INSERTED GAME CARD ------------------------------------------------+\n\n"
            CREAM "       Game %d of %d\n"
            "       Title ID   %016" PRIx64 "\n"
            "       Version    %" PRIu32 "\n\n"
-           MINT "   +------------------------------------------------------------------------------+\n\n"
+           MINT "   +----------------------------------------------------------------------+\n\n"
            CREAM "   What goes in your box?\n"
            MUTED "     RomFS: game assets       ExeFS: program files\n"
            "     Base cartridge only; no updates, DLC, tickets, or keys.\n\n"

@@ -28,6 +28,7 @@ The pastel console dashboard shows total files, MiB copied, average throughput,
 elapsed time, the last seen filename, and the four most recently completed files.
 Its animated bar indicates activity, not percentage: no extra cartridge scan is
 performed to calculate a total. Copying, output paths, and cancellation are unchanged.
+Long filenames are shortened only on screen to fit the 80-column console.
 
 Existing title directories are never overwritten. If a copy fails or is
 cancelled, its **partial output remains**; move or remove it before trying

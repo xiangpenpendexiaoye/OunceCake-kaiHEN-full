@@ -46,12 +46,27 @@ int main(int argc, char **argv)
         output[length] = 0;
         fclose(capture);
         size_t used = 0;
+        unsigned column = 1, saved_column = 1;
         for (size_t i = 0; i < length; ++i) {
             if (output[i] == '\x1b' && output[i + 1] == '[') {
+                const char *sequence = output + i + 2;
                 i += 2;
                 while (i < length && !(output[i] >= '@' && output[i] <= '~'))
                     ++i;
+                if (output[i] == 'H') {
+                    unsigned row;
+                    column = 1;
+                    (void)sscanf(sequence, "%u;%u", &row, &column);
+                } else if (output[i] == 's') {
+                    saved_column = column;
+                } else if (output[i] == 'u') {
+                    column = saved_column;
+                }
             } else {
+                if (output[i] == '\n' || output[i] == '\r')
+                    column = 1;
+                else
+                    assert(column++ <= 80);
                 plain[used++] = output[i];
             }
         }
