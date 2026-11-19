@@ -8,7 +8,7 @@ import tarfile
 import tempfile
 
 repo = pathlib.Path(__file__).resolve().parents[2]
-sdk = pathlib.Path(os.environ.get("DEVKITPRO", pathlib.Path.home() / "Switch2Port/.switch2-sdk/opt/devkitpro"))
+sdk = pathlib.Path(os.environ.get("DEVKITPRO", "/opt/devkitpro"))
 part_bytes = 1024 * 1024
 with tempfile.TemporaryDirectory(prefix="ouncecake-tar-") as directory:
     work = pathlib.Path(directory)

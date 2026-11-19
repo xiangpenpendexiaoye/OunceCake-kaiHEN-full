@@ -7,6 +7,60 @@ Tool to dump unencrypted romFS and exeFS for Switch 2 games, updates and DLC.
 Supports digital games, game cards, Switch 2 Editions, etc.
 (For NSO titles, make sure the title has been opened recently before you attempt to mount it, otherwise the mount will fail.)
 
+> [!WARNING]
+> **This fork adds an experimental kaiHEN NRO (`kaihen/`). Use it cautiously and
+> at your own risk.** It has been tested on one Switch 2 with one game card. It
+> depends on kaiHEN, a homebrew enabler that its own authors describe as a work in
+> progress with full system access that can brick a console. Read the
+> [legal disclaimer](#legal-disclaimer) before using it.
+
+Download `ouncecake-card.nro` from this fork's
+[releases](../../releases), or build it as described below.
+
+## Legal disclaimer
+
+This is not legal advice.
+
+- This project is for **research, interoperability and personal archival of game
+  cards you own**. Do not use it with games you do not own.
+- **Never share, upload or sell dumps.** Dumped game files are copyrighted.
+  Issues and requests involving pirated content will be closed.
+- Making a backup, or using the homebrew environment it requires, may be illegal
+  where you live even if you own the game, for example where the law prohibits
+  circumventing technical protection measures (such as 17 U.S.C. § 1201 in the
+  United States or national implementations of EU Directive 2001/29/EC). You alone
+  are responsible for checking and following the law that applies to you.
+- Modifying your console may void its warranty, break its terms of use, get it
+  banned from online services, corrupt data or brick it. Back up your SD card.
+- This repository and its releases contain no Nintendo code, keys, firmware or
+  game data. The tool provides no keys and no decryption method; it reads what
+  the console's own filesystem services return for the inserted card.
+- Not affiliated with or endorsed by Nintendo. Nintendo Switch is a trademark of
+  Nintendo.
+- The software is provided **without any warranty**, as stated in the GPLv2
+  (`LICENSE`, sections 11 and 12).
+
+## Resources and credits
+
+- [OunceCake](https://github.com/misshexa66/OunceCake) by misshexa66: the original
+  dumper, its game-card mount layout, and the FTP/RPC tool documented below.
+- [kaiHEN](https://github.com/ouncebrew/kaihen) and its `libkaihen` protocol:
+  the homebrew environment and loader-root handoff used for ExeFS.
+- [ounce-devkit](https://github.com/ouncebrew/ounce-devkit),
+  [libounce](https://github.com/ouncebrew/libounce) and
+  [libnx](https://github.com/switchbrew/libnx): the Switch 2 toolchain and library.
+- [devkitPro](https://devkitpro.org): devkitA64, newlib and the Switch portlibs.
+- [libarchive](https://github.com/libarchive/libarchive): TAR writer.
+- [ftpd](https://github.com/mtheall/ftpd), as ported in
+  [OunceShell](https://github.com/kurumuz/ounceshell): the optional SD FTP recovery NRO.
+- [CivSwitchFS-kaiHEN](https://github.com/s8n/CivSwitchFS-kaiHEN): the kaiHEN
+  entry point used for testing (kaiHEN 20261117.1).
+- [Atmosphère](https://github.com/Atmosphere-NX/Atmosphere): code the original
+  OunceCake borrows, hence the GPLv2.
+
+License texts for everything linked into the NRO are listed in
+[`kaihen/THIRD_PARTY_NOTICES.md`](kaihen/THIRD_PARTY_NOTICES.md).
+
 ## kaiHEN game-card dumper
 
 The separate `kaihen/` target is an on-demand Switch 2 NRO, not a resident plugin.
@@ -14,6 +68,8 @@ It reads **only the inserted cartridge's base** decrypted RomFS and ExeFS; unlik
 the original RPC tool, it does not extract installed updates, DLC, raw cartridge
 images, tickets or keys, and it does not start an FTP server.
 
+Building needs [ounce-devkit](https://github.com/ouncebrew/ounce-devkit) 20261117
+and devkitPro's `switch-libarchive` package.
 Build with `DEVKITPRO=/path/to/devkitpro make -C kaihen`, then copy
 `kaihen/ouncecake-card.nro` to `sdmc:/switch/ouncecake-card.nro`.
 Insert your game card and launch it through kaiHEN's hbmenu. Tap Prev/Next and
@@ -84,11 +140,11 @@ is `/switch/OunceCake/dump.log`. Uploads, deletion, rename, and directory mutati
 are disabled. No internal filesystems are exposed. B stops FTP and returns to
 hbmenu; running it does not require rebooting kaiHEN.
 
-## Disclaimer
+## Original OunceCake disclaimer
 
 For the love of God, do NOT share any files you rip using this tool. It is to be used with ONLY your own games on your OWN system. This tool doesn't provide system keys or any method to decrypt files. The files are loaded normally by the system, then pulled over FTP.
 
-## Usage
+## Usage (original RPC/FTP tool)
 
 0. Take note of your Switch 2's local IP address. It can be found in the network settings.
 
