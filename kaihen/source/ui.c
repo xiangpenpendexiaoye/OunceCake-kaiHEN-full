@@ -145,7 +145,7 @@ static void metric(int x, const char *label, const char *value, const char *deta
     text(x+20,264,1,14,label,MUTED);
     int scale = strlen(value) > 7 ? 1 : 2;
     text(x+20,298,scale,14,value,INK);
-    text(x+20,348,1,14,detail,MUTED);
+    text(x+20,348,1,15,detail,MUTED);
 }
 
 void ui_set_font(const uint16_t *data)
@@ -197,7 +197,7 @@ void ui_render(uint32_t *pixels, unsigned stride)
         round_rect(48,480,768,116,20,MINT);
         snprintf(value,sizeof(value),"%.40s",view.note);
         text(72,500,1,44,value,INK);
-        text(72,536,1,44,"A toggles a row. Plus starts. Touch works too.",MUTED);
+        text(72,536,1,44,"A toggles a row. Plus starts. Touch works.",MUTED);
         button(&begin,PINK);
         button(&back,PAPER);
         text(320,644,1,50,"Each part is packed into 2 GiB TAR files.",MUTED);
@@ -212,7 +212,12 @@ void ui_render(uint32_t *pixels, unsigned stride)
         snprintf(value,sizeof(value),"%.1f",mib);
         metric(352,"MiB PACKED",value,"uncompressed");
         snprintf(value,sizeof(value),"%.2f",view.recent_rate);
-        snprintf(detail,sizeof(detail),"avg %.2f MiB/s",elapsed>0?mib/elapsed:0.0);
+        double average = elapsed > 0 ? mib/elapsed : 0.0;
+        /* 15 glyphs fit the card; a 4-digit rate would eat the unit. */
+        if (average >= 1000.0)
+            snprintf(detail,sizeof(detail),"avg 999+ MiB/s");
+        else
+            snprintf(detail,sizeof(detail),"avg %.1f MiB/s",average);
         metric(656,"NOW MiB/s",value,detail);
         snprintf(value,sizeof(value),"%02" PRIu64 ":%02" PRIu64 ":%02" PRIu64,
                  seconds/3600,seconds/60%60,seconds%60);
