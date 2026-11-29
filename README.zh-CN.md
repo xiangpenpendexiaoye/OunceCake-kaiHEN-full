@@ -57,6 +57,8 @@
 
 各层从不合成。上级工具会把更新挂到本体之上、把 DLC 补丁挂到 DLC 之上（靠 `engine/program.cjs`、`engine/fs-context.cjs`、`engine/dlc.cjs` 改 FS 状态），让 FTP 客户端看到一棵合并树。导出恰恰需要各层分开，而合成需要活进程来打补丁，所以这里的每个 `romfs.tar` / `exefs.tar` 都是单个内容的原始分区。
 
+**实测限制：base 只能由非本应用导出，update 只能由本应用导出。** 两者需要在不同的应用上下文下分两次导出；要得到一套能打成 nup 的完整数据，请把两次导出的 `base/` 与 `updates/` 合并到同一个 dump 目录后再运行转换脚本。`manifest.txt` 里本体那行必须是 `ok`、且本体要有 `exefs/main.npdm`，否则 NSP Box 读不到标题 ID。
+
 ```
 sdmc:/switch/OunceCake/dumps/<应用 id>[-NNN]/
   manifest.txt
@@ -124,7 +126,7 @@ python3 tools/dump_to_nspbox.py "C:/Users/HIGHLEAVES/Desktop/temp/.../dumps/<应
 
 **⑥ 使用说明**
 
-从标题屏点 `说明 [Y]` 或按 Y 进入。说明导出结果是 TAR 分卷、不是 NUP，NSP Box 4.0 无法直接识别；必须先在 PC 上运行 `tools/dump_to_nspbox.py`，再把生成的 `<导出目录>-nspbox` 交给 NSP Box 的「NUP 工具 → 文件夹 → NUP」。页面上还提示本体需有 `exefs/main.npdm`、且 `manifest.txt` 里本体那行必须为 `ok`。按 B 返回。
+从标题屏点 `说明 [Y]` 或按 Y 进入。页面开头就提示实测限制——base 只能由非本应用导出、update 只能由本应用导出，需要分两次导出再合并；随后说明导出结果是 TAR 分卷、不是 NUP，NSP Box 4.0 无法直接识别，必须先在 PC 上运行 `tools/dump_to_nspbox.py`，再把生成的 `<导出目录>-nspbox` 交给 NSP Box 的「NUP 工具 → 文件夹 → NUP」。页面上还提示本体需有 `exefs/main.npdm`、且 `manifest.txt` 里本体那行必须为 `ok`。按 B 返回。
 
 #### 按键
 

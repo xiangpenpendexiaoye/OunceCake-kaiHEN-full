@@ -375,6 +375,10 @@ void ui_render(uint32_t *pixels, unsigned stride)
         /* Explain the one thing users trip over: a raw dump is a set of TAR
          * slices and NSP Box cannot see it until the PC tool is run. */
         static const char *const guide[][2] = {
+            { "Note: base dumps only from a non-self application;",
+              "注意：base 只能由非本应用导出；" },
+            { "      updates only from the self application.",
+              "      update 只能由本应用导出。" },
             { "1. Output is split TAR parts (.tar.partNNNNNN).",
               "1. 产物是 TAR 分卷（.tar.partNNNNNN）。" },
             { "    It is NOT a NUP and NSP Box cannot read it.",
@@ -397,7 +401,7 @@ void ui_render(uint32_t *pixels, unsigned stride)
         text(80,212,1,70,t("Dumps are not NUP files. One PC step is required.",
                             "导出结果不是 NUP，必须在 PC 上做一步转换。"),MUTED);
         for (unsigned i = 0; i < sizeof(guide)/sizeof(*guide); ++i)
-            text(80,256+(int)i*40,1,72,t(guide[i][0],guide[i][1]),INK);
+            text(80,256+(int)i*34,1,72,t(guide[i][0],guide[i][1]),INK);
         round_rect(48,616,1184,40,20,MINT);
         text(64,624,1,70,t("Full steps are in README.md / README.zh-CN.md.",
                             "完整步骤见 README.md / README.zh-CN.md。"),MUTED);

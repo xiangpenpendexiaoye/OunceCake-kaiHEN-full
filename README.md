@@ -89,6 +89,14 @@ a DLC patch on top of its DLC, by patching FS state (`engine/program.cjs`,
 A dump wants the layers apart, and composing them needs a live process to patch,
 so every `romfs.tar` / `exefs.tar` here is the raw partition of a single content.
 
+**Observed limitation: the base can only be dumped from a non-self application,
+and updates can only be dumped from the self application.** The two therefore
+require two separate runs in different application contexts. To get a complete
+set that packs into a nup, merge the `base/` and `updates/` from both runs into
+one dump directory before running the converter. The base line in
+`manifest.txt` must be `ok` and the base needs `exefs/main.npdm`, or NSP Box
+cannot read the title ID.
+
 ```
 sdmc:/switch/OunceCake/dumps/<application-id>[-NNN]/
   manifest.txt
@@ -211,8 +219,10 @@ Reach it from the title screen with the `Guide [Y]` button or the Y button. It
 explains the step people miss: a dump is split TAR parts, not a NUP, and NSP Box
 4.0 cannot read it as-is. Run `tools/dump_to_nspbox.py` on a PC first, then hand
 the resulting `<dump>-nspbox` folder to NSP Box's "NUP tool > Folder > NUP". It
-also reminds you that the base needs `exefs/main.npdm` and that the base line in
-`manifest.txt` must read `ok`, not `skip`. B goes back.
+opens with the observed limitation — the base dumps only from a non-self
+application and updates only from the self application, so dump them in two runs
+and merge — then reminds you that the base needs `exefs/main.npdm` and that the
+base line in `manifest.txt` must read `ok`, not `skip`. B goes back.
 
 #### Buttons
 
