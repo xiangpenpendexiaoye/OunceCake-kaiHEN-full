@@ -148,7 +148,7 @@ python3 tools/dump_to_nspbox.py "C:/Users/HIGHLEAVES/Desktop/temp/.../dumps/<应
 
 `ExeFS` 需要 kaiHEN 20261117b 或更新版本（HEN protocol 7），因为它走 loader-root 交接而不是覆盖 `fsp-ldr` 服务。更旧的版本会在创建导出目录前停止。
 
-loader-root 交接在部分主机上是**间歇性**失败的：同一层可能第一次被拒、下一次就成功（只读探针证实过同一张卡带的本体 ExeFS 一次失败、一次成功）。因此 ExeFS 挂载失败时会自动重试，最多 5 次，每次都向 kaiHEN 重新申请 loader root（不复用被拒的会话），并按需要再请 ES 准备标题密钥。`dump.log` 会记录每次 `ExeFS attempt n/5` 的结果；只有 5 次全失败才把该层记为 `skip`。若某层持续失败，先确认 kaiHEN 版本，再用只读探针（`kaihen/probe/`）区分是签名校验问题还是标题密钥问题。
+loader-root 交接在部分主机上是**间歇性**失败的：同一层可能第一次被拒、下一次就成功。因此 ExeFS 挂载失败时会自动重试，最多 5 次，每次都向 kaiHEN 重新申请 loader root（不复用被拒的会话），并按需要再请 ES 准备标题密钥。`dump.log` 会记录每次 `ExeFS attempt n/5` 的结果；只有 5 次全失败才把该层记为 `skip`。若某层持续失败，先确认 kaiHEN 版本，必要时重新导出一次。
 
 ### 界面与日志
 
@@ -167,18 +167,6 @@ cat exefs.tar.part* | tar -xf - -C exefs
 请解压到 PC 的文件系统上，**不要解回 FAT32 的 SD 卡**：原始的密集目录可能放不下。不需要额外合并成一个归档。空目录、长路径、UTF-8 文件名和超过 8 GiB 的文件使用 PAX TAR。挂载接口仍限制完整源路径为 0x301 字节、文件名为 255 字节；无法表示的路径会中止该层而不是跳过。请对导出的未加密游戏文件保密。
 
 `kaihen/tests/syntax.sh` 可在 PC 上用 `kaihen/tests/mock` 里的少量替身对这些源码做类型检查（libarchive 由 `kaihen/tests/archive_test.py` 覆盖），不需要主机就能抓到拼写错误。
-
-### 只读挂载探针（不导出数据）
-
-导出失败时，若只想确认主机能不能读到某一层的 RomFS/ExeFS，不想再等一次完整导出，用 `kaihen/probe` 里的探针。它遍历所有已安装应用，对每个本体/更新/DLC 记录逐个尝试导出器使用的相同挂载（RomFS 走内容存储服务，ExeFS 走 loader-root 交接；`0x7d802`/`0x320002` 时同样先向 ES 准备密钥再重试），ExeFS 成功时再读 `code:/main.npdm` 的头部。**它只挂载和读取几十字节，不打 TAR、不复制游戏数据**，几秒到几十秒即可完成，结果写到 `sdmc:/switch/OunceCake/probe.log`，可通过 FTP 直接取回。
-
-```sh
-DEVKITPRO=/path/to/devkitpro make -C kaihen/probe
-# 复制到 sdmc:/switch/ouncecake-probe.nro 后从 hbmenu 启动
-# 按 B 退出，然后读取 sdmc:/switch/OunceCake/probe.log
-```
-
-日志按标题分组，每层每个内容记录 `RomFS: OK|FAIL <result> (<name>)`、程序 ID、`ExeFS: OK|FAIL …`，ExeFS 成功时再记录 `NPDM: META ok, program id …`。据此可直接区分三类问题：RomFS 失败是内容路径/密钥问题；ExeFS 报 `RomNcaHeaderSignature1VerificationFailed (0x1fb402)` 是主机侧签名验证/kaiHEN 环境问题，导出器与上级工具都不对它重试；ExeFS 成功但 `NPDM` 读不到则是NPDM 本身的问题。探针与导出器共用 `oz_*` 模块，不依赖图形界面、字体或 libarchive。
 
 ## 独立的 SD FTP 恢复 NRO
 

@@ -427,9 +427,8 @@ static Result mount_romfs(const OzLayer *layer, const char *content_path)
 }
 
 /* The loader-root handoff is intermittent on some consoles: the same content
- * may be rejected once and accepted on the next attempt (a probe run proved
- * exactly this for the game card). Each retry therefore asks kaiHEN for a
- * fresh root instead of reusing the rejected session. */
+ * may be rejected once and accepted on the next attempt. Each retry therefore
+ * asks kaiHEN for a fresh root instead of reusing the rejected session. */
 #define EXEFS_MOUNT_ATTEMPTS 5
 
 static Result mount_code(const OzLayer *layer, const char *content_path, u64 program_id)

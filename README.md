@@ -249,14 +249,13 @@ still fails, use the RPC tool for that title.
 loader-root handoff rather than an `fsp-ldr` service override. Older builds stop
 before creating a dump.
 
-The loader-root handoff is intermittent on some consoles: the read-only probe
-has seen the same game-card base ExeFS fail once and succeed on the next run.
-ExeFS mounts are therefore retried up to 5 times, each time asking kaiHEN for a
-fresh root instead of reusing the rejected session (and preparing the title key
-through ES again when needed). `dump.log` records every `ExeFS attempt n/5`;
-a layer is only marked `skip` after all five fail. If a layer keeps failing,
-check the kaiHEN version and use the probe (`kaihen/probe/`) to tell a signature
-failure from a missing title key.
+The loader-root handoff is intermittent on some consoles: the same layer can be
+rejected once and succeed on the next run. ExeFS mounts are therefore retried
+up to 5 times, each time asking kaiHEN for a fresh root instead of reusing the
+rejected session (and preparing the title key through ES again when needed).
+`dump.log` records every `ExeFS attempt n/5`; a layer is only marked `skip`
+after all five fail. If a layer keeps failing, check the kaiHEN version and
+try the dump again.
 
 ### Screen and log
 
@@ -303,33 +302,6 @@ Keep the dumped, unencrypted game files private.
 `kaihen/tests/syntax.sh` type-checks these sources on a PC against the small
 stand-ins in `kaihen/tests/mock` (libarchive is covered by
 `kaihen/tests/archive_test.py`), which catches typos without a console.
-
-### Read-only mount probe (no data dumped)
-
-When a dump fails and you only want to know whether the console can mount a
-layer, use the probe in `kaihen/probe`. It walks every installed application
-and, for each base/update/DLC record, tries the exact mounts the dumper uses
-(RomFS through the content storage service, ExeFS through the loader-root
-handoff, with the same ES key-preparation retry on `0x7d802`/`0x320002`) and,
-when ExeFS mounts, reads the `code:/main.npdm` header. It mounts and reads a few
-dozen bytes only — no TAR, no game data copied — so a run takes seconds, and
-the result is written to `sdmc:/switch/OunceCake/probe.log` for FTP retrieval.
-
-```sh
-DEVKITPRO=/path/to/devkitpro make -C kaihen/probe
-# copy to sdmc:/switch/ouncecake-probe.nro, launch from hbmenu,
-# press B to exit, then read sdmc:/switch/OunceCake/probe.log
-```
-
-The log groups results by title and records `RomFS: OK|FAIL <result> (<name>)`,
-the program id, and `ExeFS: OK|FAIL …` for every content, plus `NPDM: META ok,
-program id …` when ExeFS succeeds. That separates three cases: a RomFS failure
-is a content-path/key problem; `ExeFS` reporting
-`RomNcaHeaderSignature1VerificationFailed (0x1fb402)` is a console-side
-signature/kaiHEN issue that neither the dumper nor the parent tool retries; and
-an ExeFS success with no `NPDM` line is a bad NPDM. The probe shares the
-dumper's `oz_*` modules but needs neither the graphical UI, the font, nor
-libarchive.
 
 ## Standalone SD FTP recovery
 
