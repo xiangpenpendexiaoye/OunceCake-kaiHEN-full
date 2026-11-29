@@ -105,7 +105,8 @@ content, for example `base/65536/0/romfs.tar.part000000`. `manifest.txt` records
 complete without unpacking anything.
 
 Building needs [ounce-devkit](https://github.com/ouncebrew/ounce-devkit) 20261117
-and devkitPro's `switch-libarchive` package. On-screen text is written as
+and devkitPro's `switch-libarchive` and `switch-zlib` packages (the latter
+inflates the compressed name table on 21.0.0+). On-screen text is written as
 `t("English", "中文")`, and the Chinese glyphs live in a 16x16 bitmap table that
 `tools/make_cjk_font.py` harvests from those literals; rerun it after editing any
 Chinese string, and `--check` reports a stale table.
@@ -122,8 +123,13 @@ shows Chinese, everything else English. The English screens below
 
 [![Title selection screen](docs/screenshots/en-1-title.png)](docs/screenshots/en-1-title.png)
 
-The first screen lists every installed application with the storage it lives on
-(internal memory, SD card or game card). Tap `< Prev` / `Next >`, or use the D-pad
+The first screen lists every installed application: its name, the hex title id,
+the version and the storage it lives on (internal memory, SD card or game card).
+The name comes from the console's control data (NACP) in the system language;
+when that name contains glyphs the built-in bitmap font cannot draw (kana, or
+ideographs the UI never uses), the tool falls back to the English name, so a
+Chinese console will sometimes show an English title. A title with no control
+data simply leaves the name row empty. Tap `< Prev` / `Next >`, or use the D-pad
 and A. The `About` button at the bottom right (or the Minus button) opens the
 about screen.
 

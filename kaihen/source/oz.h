@@ -60,7 +60,13 @@ typedef struct {
     u64 id;
     u32 version;
     u8 storages;  /* bit mask over OZ_STORAGE_COUNT slots */
+    char name[96]; /* NACP title in the console language, "" when unavailable */
 } OzTitle;
+
+/* oz_nacp.c */
+Result oz_nacp_open(void);
+void oz_nacp_close(void);
+Result oz_nacp_name(u64 title_id, char *out, size_t size);
 
 /* oz_ncm.c */
 Result oz_ncm_open(void);

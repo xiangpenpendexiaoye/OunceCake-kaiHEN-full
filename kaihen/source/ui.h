@@ -14,7 +14,8 @@ UiAction ui_touch(bool down, int x, int y);
 void ui_message(const char *message);
 void ui_header(const char *status);
 void ui_card(uint64_t id, uint32_t version, int selected, int count);
-void ui_title(uint64_t id, uint32_t version, const char *note, int selected, int count);
+void ui_title(uint64_t id, uint32_t version, const char *name, const char *note,
+              int selected, int count);
 void ui_scope(const char *note, const bool *enabled, int count);
 void ui_scope_select(int row);
 int ui_scope_selected(void);

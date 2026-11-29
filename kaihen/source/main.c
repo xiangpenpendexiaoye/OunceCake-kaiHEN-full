@@ -116,7 +116,8 @@ static bool select_title(const OzTitle *titles, int count, int *selected)
     char note[48];
     while (appletMainLoop()) {
         storage_note(titles[*selected].storages, note, sizeof(note));
-        ui_title(titles[*selected].id, titles[*selected].version, note, *selected, count);
+        ui_title(titles[*selected].id, titles[*selected].version, titles[*selected].name,
+                 note, *selected, count);
         present();
         for (;;) {
             if (!appletMainLoop())
@@ -492,6 +493,11 @@ static void collect_titles(OzTitle *titles, int *count)
                 titles[at].id = records[i].id;
                 titles[at].version = records[i].version;
                 titles[at].storages = 0;
+                titles[at].name[0] = 0;
+                /* Control data is optional: a card-only title may not have
+                   it, and the screen falls back to the bare title id. */
+                (void)oz_nacp_name(titles[at].id, titles[at].name,
+                                   sizeof(titles[at].name));
             }
             if (records[i].version > titles[at].version)
                 titles[at].version = records[i].version;
@@ -519,6 +525,9 @@ static int run_dump(void)
         dump_log("Could not open the content manager: %08x\n", rc);
         return 1;
     }
+    rc = oz_nacp_open();
+    if (R_FAILED(rc))
+        dump_log("Application names are unavailable: %08x\n", rc);
 
     int count = 0;
     collect_titles(titles, &count);
@@ -626,6 +635,7 @@ done:
         dump_log_close();
         log_open = false;
     }
+    oz_nacp_close();
     oz_ncm_close();
     return status;
 }

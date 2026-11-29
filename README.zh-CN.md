@@ -39,6 +39,7 @@
 | `kaihen/source/oz_ncm.c` | 跨 NAND / SD / 卡带枚举 base、update、DLC、DLC 补丁的记录与内容 | `engine/content.cjs` 的 `discover*` / `resolveContent` |
 | `kaihen/source/oz_mount.c` | 挂 RomFS（fs type 1=Program、6=Data）与 ExeFS（经 kaiHEN loader root，任意 storage） | `engine/program.cjs`、原 `card.c`/`romfs.c`/`exefs.c` |
 | `kaihen/source/oz_es.c` | 挂载失败时向 ES 申请标题密钥（content storage cmd 20 → ES cmd 503） | `engine/program.cjs` 的 `prepareInstalledLicense` |
+| `kaihen/source/oz_nacp.c` | 读 NACP 控制数据取应用名，兼容 21.0.0+ 的压缩格式 | 上级工具没有名字，新增 |
 | `kaihen/source/oz_text.c` | 读系统语言，决定界面用中文还是英文 | 新增 |
 | `kaihen/source/oz_font_cjk.c` | 16×16 中文点阵字库，只含界面用到的字形（`tools/make_cjk_font.py` 生成） | 新增 |
 | `kaihen/source/main.c` | 规划分层、逐层挂载打包、失败软跳过、写 manifest | `engine/dlc.cjs` + `fs-context.cjs` 的编排逻辑 |
@@ -66,7 +67,7 @@ sdmc:/switch/OunceCake/dumps/<应用 id>[-NNN]/
 
 一个内容记录里若含多个 Program 或 Data 内容——多程序标题，或带多份数据档案的 DLC——会为每个内容加一层编号子目录，例如 `base/65536/0/romfs.tar.part000000`。`manifest.txt` 为每个计划中的层记录 `ok` 或 `skip`，PC 端脚本无需解包就能判断哪些已完成。
 
-构建需要 [ounce-devkit](https://github.com/ouncebrew/ounce-devkit) 20261117 与 devkitPro 的 `switch-libarchive` 包。用 `DEVKITPRO=/path/to/devkitpro make -C kaihen` 构建，然后把 `kaihen/ouncecake-card.nro` 复制到 `sdmc:/switch/ouncecake-card.nro`。
+构建需要 [ounce-devkit](https://github.com/ouncebrew/ounce-devkit) 20261117，以及 devkitPro 的 `switch-libarchive` 与 `switch-zlib` 包（后者用于解开 21.0.0+ 的 NACP 名字表）。用 `DEVKITPRO=/path/to/devkitpro make -C kaihen` 构建，然后把 `kaihen/ouncecake-card.nro` 复制到 `sdmc:/switch/ouncecake-card.nro`。
 
 界面文案写成 `t("English", "中文")`，中文字形由 `tools/make_cjk_font.py` 从源码里的中文字面量提取后生成 `oz_font_cjk.c`。**改完任何中文文案都要重跑一次**，`python3 tools/make_cjk_font.py --check` 可检查字库是否过期。
 
@@ -78,7 +79,7 @@ sdmc:/switch/OunceCake/dumps/<应用 id>[-NNN]/
 
 [![选择要导出的标题](docs/screenshots/zh-1-title.png)](docs/screenshots/zh-1-title.png)
 
-第一屏列出所有已安装应用，并标注它装在哪里（机身内存 / SD 卡 / 游戏卡）。点 `< 上一页` / `下一页 >` 翻页，或用方向键加 A 确认。右下角的 `关于` 按钮（或手柄的 Minus 键）打开关于页。
+第一屏列出所有已安装应用，从上到下是应用名、十六进制 title id、版本和所在位置（机身内存 / SD 卡 / 游戏卡）。名字来自主机的控制数据（NACP），优先取系统语言那一份；如果那份名字里有内置点阵字库画不出的字（例如日文假名或界面没用到的汉字），会自动改用英文名，所以中文系统上偶尔会看到英文名。名字取不到时该行留空，只剩 title id。点 `< 上一页` / `下一页 >` 翻页，或用方向键加 A 确认。右下角的 `关于` 按钮（或手柄的 Minus 键）打开关于页。
 
 **② 选择导出范围**
 

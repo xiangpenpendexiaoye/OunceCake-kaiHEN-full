@@ -12,4 +12,6 @@
  */
 void oz_text_init(void);
 bool oz_text_chinese(void);
+int oz_text_language(void);
+bool oz_text_covers(const char *text);
 const char *t(const char *en, const char *zh);

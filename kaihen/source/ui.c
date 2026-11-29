@@ -73,7 +73,7 @@ static struct {
     uint64_t started, now, drawn, bytes, previous_bytes, sampled, sampled_bytes;
     double recent_rate;
     unsigned files, previous_files, recent_count, log_count;
-    char heading[80], note[48], destination[128], current[NAME_BYTES];
+    char heading[80], name[128], note[48], destination[128], current[NAME_BYTES];
     char recent[RECENT_FILES][NAME_BYTES];
     char messages[LOG_LINES][LOG_BYTES];
     bool scope[SCOPE_ROWS];
@@ -250,13 +250,21 @@ void ui_render(uint32_t *pixels, unsigned stride)
     if (view.screen == Selection) {
         round_rect(48,152,1184,300,24,PAPER);
         snprintf(value,sizeof(value),t("TITLE %d / %d","标题 %d / %d"),view.selected+1,view.count);
-        text(80,188,1,40,value,BERRY);
-        text(80,236,1,42,view.note,MUTED);
+        text(80,184,1,40,value,BERRY);
+        /* The name is the first thing a player recognises; the id below is
+           the identifier the dump is keyed on. */
+        int y = 220;
+        if (view.name[0]) {
+            text(80,y,1,68,view.name,INK);
+            y += 40;
+        }
         snprintf(value,sizeof(value),"%016" PRIx64,view.id);
-        text(80,270,2,20,value,INK);
+        text(80,y,2,20,value,INK);
+        y += 44;
         snprintf(value,sizeof(value),t("Version %" PRIu32,"版本 %" PRIu32),view.version);
-        text(80,330,1,42,value,MUTED);
-        text(80,396,1,65,t("Base, updates and add-on content, wherever they live.",
+        text(80,y,1,42,value,MUTED);
+        text(80,y+28,1,42,view.note,MUTED);
+        text(80,y+72,1,65,t("Base, updates and add-on content, wherever they live.",
                             "本体、更新与追加内容，不论装在哪里。"),MUTED);
         button(&previous,MINT);
         button(&next,MINT);
@@ -359,7 +367,7 @@ void ui_render(uint32_t *pixels, unsigned stride)
         text(72,556,1,64,t("This fork only adds on-console layer dumping.",
                             "本 fork 只增加了机内分层导出。"),MUTED);
         button(&about_close,PINK);
-        text(48,686,1,60,"github.com/yetoo123/OunceCake-kaiHEN-full",MUTED);
+        text(48,686,1,60,"gitee.com/yetoo123/OunceCake-kaiHEN-full",MUTED);
     } else {
         round_rect(48,152,1184,128,24,view.screen==Finished&&!view.status?MINT:PINK);
         const char *heading=view.screen==Status?view.heading:
@@ -466,16 +474,18 @@ void ui_card(uint64_t id,uint32_t version,int selected,int count)
     view.version=version;
     view.selected=selected;
     view.count=count;
+    view.name[0]=0;
     snprintf(view.note,sizeof(view.note),"%s","INSERTED CARTRIDGE");
 }
 
-void ui_title(uint64_t id,uint32_t version,const char *note,int selected,int count)
+void ui_title(uint64_t id,uint32_t version,const char *name,const char *note,int selected,int count)
 {
     view.screen=Selection;
     view.id=id;
     view.version=version;
     view.selected=selected;
     view.count=count;
+    snprintf(view.name,sizeof(view.name),"%s",name?name:"");
     snprintf(view.note,sizeof(view.note),"%s",note?note:"");
 }
 
