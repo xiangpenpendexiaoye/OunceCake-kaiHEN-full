@@ -50,6 +50,9 @@ typedef struct {
     u8 content_type;
     u8 attributes;
     bool program;   /* a Program NCA carries ExeFS as well as RomFS */
+    bool romfs_required; /* base needs a RomFS; a code-only update does not */
+    bool romfs_missing;  /* set when the RomFS could not be dumped */
+    u64 program_id; /* NPDM application id, 0 when it could not be read */
     OzContent content;
 } OzLayer;
 

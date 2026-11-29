@@ -70,7 +70,9 @@ sdmc:/switch/OunceCake/dumps/<应用 id>[-NNN]/
 
 本体不写版本目录，DLC 补丁与 DLC 本体同级——这正是 [NSP Box 4.0](https://github.com/smarkyie/NSP-Box) 的 `base/updates/dlc` 约定（它的 `discover()` 只认目录下**直接**含 `exefs/` 或 `romfs/` 的层）。补丁与 DLC 本体的版本号是两套独立计数，撞号时目录版本会顺延一位，真实版本记在 `manifest.txt`。
 
-一个内容记录里若含多个 Program 或 Data 内容——多程序标题，或带多份数据档案的 DLC——第一个内容写在层根目录，其余放在编号子目录，例如 `base/1/romfs.tar.part000000`（NSP Box 只读取第一个）。`manifest.txt` 为每个计划中的层记录 `ok` 或 `skip` 与内容版本，例如 `ok base v917504`，PC 端脚本无需解包就能判断哪些已完成。
+一个内容记录里若含多个 Program 或 Data 内容——多程序标题，或带多份数据档案的 DLC——只有其中一个能放在层根目录，因为 NSP Box 只读那里的 `exefs/` 与 `romfs/`。content 0 写层根，其余放在编号子目录，例如 `base/1/romfs.tar.part000000`。`manifest.txt` 每层记录 `ok`、`part` 或 `skip`、内容版本，程序内容还带 NPDM ID，例如 `ok   base v0 npdm 0100F2C0115B6000`。
+
+到底哪个内容该放根目录，由 PC 端决定：导出时不能先把所有内容的程序 ID 都查一遍——挨个打开它们会给文件系统服务留下一份 code 挂载，随后第一个 RomFS 挂载就再也不返回。`tools/dump_to_nspbox.py` 会从导出的 ExeFS 里重新读出 NPDM ID，把属于本标题的内容提上去；所以即使层根目录恰好是 Switch 2 Edition 附带的独立补丁程序（`0400...`），结果依然正确。
 
 ### 转成 nup 归档（NSP Box 4.0）
 
@@ -82,6 +84,8 @@ python3 tools/dump_to_nspbox.py "C:/Users/HIGHLEAVES/Desktop/temp/.../dumps/<应
 
 输出默认在 `<dump 目录>-nspbox/`，再到 NSP Box「NUP 工具 → 文件夹 → NUP」选它即可。脚本也能处理旧版 NRO 的 `base/<版本>/` 与 `dlc/<id>/updates/<版本>/` 布局（自动拍平）；默认保留全部版本，`--latest-only` 才只留最新版本。
 
+- 导出会保留一个记录里的全部内容，所以脚本先选出 NPDM 程序 ID 属于本体家族的那个，解包到层根目录；随后打印本体与每个 update 的程序 ID（按 NSP Box 的规则掩码），无法配对时明确报告。
+- content 0 永远在层根目录，其余从 1 开始编号，所以不会出现 `0/` 目录。若这次 dump 里没有 base（base 只能由非本应用导出），脚本无法比对 ID，此时按这个布局信任层根，而不是挑「看起来更完整」的内容；缺 RomFS 的 update 会提示为 ExeFS-only，NSP Box 可以直接接受。
 - NSP Box 从 `exefs/main.npdm` 读标题 ID，本体 ExeFS 必须完整；挂载失败的层会在 `dump.log` 和 `manifest.txt` 里记 `skip`。
 - DLC 本体和补丁会以同 ID 的两个版本进入 NUP，`NUP → NSP` 时导出两个 DLC NSP，按版本选装。
 - `.nup` 属于实验性格式，能否挂载取决于模拟器；NSP Box 建议模拟器内存设为 12 GiB。
@@ -151,6 +155,8 @@ python3 tools/dump_to_nspbox.py "C:/Users/HIGHLEAVES/Desktop/temp/.../dumps/<应
 `ExeFS` 需要 kaiHEN 20261117b 或更新版本（HEN protocol 7），因为它走 loader-root 交接而不是覆盖 `fsp-ldr` 服务。更旧的版本会在创建导出目录前停止。
 
 loader-root 交接在部分主机上是**间歇性**失败的：同一层可能第一次被拒、下一次就成功。因此 ExeFS 挂载失败时会自动重试，最多 5 次，每次都向 kaiHEN 重新申请 loader root（不复用被拒的会话），并按需要再请 ES 准备标题密钥。`dump.log` 会记录每次 `ExeFS attempt n/5` 的结果；只有 5 次全失败才把该层记为 `skip`。若某层持续失败，先确认 kaiHEN 版本，必要时重新导出一次。
+
+RomFS 挂载同样会重试：最多 5 次、间隔 200 ms，每次重试前先关掉 FS storage 句柄——句柄泄漏本身就会让同一内容的下一次尝试继续失败。**ExeFS 先导、RomFS 后导**：ExeFS 才是能标识这一层的那一半，而补丁程序可能只有代码、没有 RomFS，此时 `romfsMountFromStorage` 只能返回 `IoError`（`0x1559`）。这种 update 会记成 `part`（仅 ExeFS），NSP Box 可以接受——打包 NSP 时会把本体的 RomFS 合并进更新。本体仍然必须有 RomFS，缺了就把该层记 `skip`。`dump.log` 会记录每次 `RomFS attempt n/5`，并区分是“打不开 storage”还是“读不到 RomFS 头”；如果某次挂载再也不返回，日志会停在这次尝试那一行。
 
 ### 界面与日志
 

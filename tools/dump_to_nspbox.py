@@ -17,9 +17,19 @@ patches under ``dlc/<id>/updates/<version>/``. NSP Box silently skips both
 (its ``discover`` in ``src/nup_tools.py`` only looks for ``exefs``/``romfs``
 directly inside a layer folder), so this script flattens them for you.
 
-A layer can also hold several contents. The dumper writes the first one in the
-layer root and the rest in numbered sub-directories; if the first content was
-skipped, this script picks the numbered sub-directory that actually has slices.
+A layer can also hold several contents. The dumper writes content 0 in the layer
+root and the rest in sub-directories numbered from 1, so there is never a ``0/``
+directory to look for. This script keeps the root whenever it holds slices, and
+only moves a numbered sibling up when the layer root was skipped entirely — or
+when the base says that sibling is the one belonging to the title.
+
+The last step compares the NPDM program id of every update with the base, the
+way NSP Box does before it merges them: the low 13 bits are masked off, so a
+base ``0100F2C0115B6000`` accepts an update ``0100F2C0115B6800`` but not the
+separate patch program a Switch 2 Edition update carries (``0400F2C0115B6001``).
+That same comparison decides which content of a multi-content layer is extracted
+into the layer root, so a dump whose root content is the patch program still
+produces a bundle NSP Box accepts.
 
 Nothing is decrypted or repacked: the TAR slices are concatenated in order and
 extracted, which is the same thing ``cat romfs.tar.part* | tar -xf -`` does.
@@ -32,6 +42,7 @@ import io
 import os
 import re
 import shutil
+import struct
 import sys
 import tarfile
 from pathlib import Path
@@ -186,49 +197,176 @@ def numeric_dirs(directory: Path) -> list[tuple[int, Path]]:
     return found
 
 
-def content_dir(directory: Path) -> Path | None:
-    """The directory that actually holds slices for one layer.
+FAMILY_MASK = ~0x1FFF
 
-    A record with several Program/Data contents puts the first one in the layer
-    root and the rest in numbered sub-directories. The first content can fail
-    to dump (an unreadable RomFS is common on updates) while a later one
-    succeeds, leaving the root empty. Pick the sub-directory that has slices,
-    preferring one with both exefs and romfs, instead of assuming index 0.
+
+def exefs_npdm(layer: Path) -> bytes | None:
+    """``main.npdm`` read straight out of a layer's ExeFS slices.
+
+    The layer has not been extracted yet when the content is chosen, so the
+    NPDM is streamed out of the first slices; an ExeFS is small enough that this
+    never has to touch more than the first part file in practice.
     """
-    if part_files(directory, "romfs") or part_files(directory, "exefs"):
-        return directory
-    children = numeric_dirs(directory)
-    if not children:
+    parts = part_files(layer, "exefs")
+    if not parts:
         return None
-    usable = [
-        (version, path)
-        for version, path in children
-        if part_files(path, "romfs") or part_files(path, "exefs")
-    ]
+    reader = io.BufferedReader(PartsReader(parts, "exefs"), buffer_size=1 << 20)
+    try:
+        with tarfile.open(fileobj=reader, mode="r|") as archive:
+            for member in archive:
+                if member.isfile() and Path(member.name).name == "main.npdm":
+                    handle = archive.extractfile(member)
+                    return handle.read() if handle is not None else None
+    except (tarfile.TarError, OSError):
+        return None
+    return None
+
+
+def npdm_id(data: bytes | None) -> int | None:
+    """ACI0 program id from NPDM bytes, or None.
+
+    That is the field NSP Box reads (``npdm_id`` in its ``nup_tools.py``); the
+    META header at the start carries a different value and is ignored.
+    """
+    if not data or len(data) < 0x74 or data[:4] != b"META":
+        return None
+    offset, size = struct.unpack_from("<II", data, 0x70)
+    if size < 0x18 or offset + 0x18 > len(data) or data[offset:offset + 4] != b"ACI0":
+        return None
+    return struct.unpack_from("<Q", data, offset + 0x10)[0]
+
+
+def npdm_program_id(layer: Path) -> int | None:
+    """Program id of an already extracted layer (``<layer>/exefs/main.npdm``)."""
+    npdm = layer / "exefs" / "main.npdm"
+    if not npdm.is_file():
+        return None
+    try:
+        return npdm_id(npdm.read_bytes())
+    except OSError:
+        return None
+
+
+def show_id(value: int | None) -> str:
+    return "-" if value is None else f"{value:016X}"
+
+
+def has_both(directory: Path) -> bool:
+    return (directory / "exefs").is_dir() and (directory / "romfs").is_dir()
+
+
+def has_exefs(directory: Path) -> bool:
+    return (directory / "exefs" / "main").is_file() and (
+        directory / "exefs" / "main.npdm"
+    ).is_file()
+
+
+def completeness(layer: Path) -> tuple[bool, bool]:
+    has_exefs = bool(part_files(layer, "exefs"))
+    has_romfs = bool(part_files(layer, "romfs"))
+    return (has_exefs and has_romfs, has_exefs)
+
+
+def choose_source(layer: Path, family: int | None, label: str) -> Path | None:
+    """The content directory of a layer to extract.
+
+    A record with several Program/Data contents writes one of them to the layer
+    root and the rest to numbered sub-directories. The console always puts
+    content 0 at the root, so the root wins whenever it holds slices at all —
+    there is no ``0/`` directory to look for.
+
+    When the base program id is known, prefer the content that belongs to the
+    same family instead: a Switch 2 Edition update also carries a separate patch
+    program (``0400...``) that NSP Box rejects, and that one ships a tiny
+    placeholder RomFS, so "the most complete content" would pick the wrong one.
+    """
+    candidates = [layer] + [path for _, path in numeric_dirs(layer)]
+    usable = [c for c in candidates if part_files(c, "romfs") or part_files(c, "exefs")]
     if not usable:
         return None
 
-    def rank(item: tuple[int, Path]) -> tuple[bool, bool, int]:
-        version, path = item
-        has_exefs = bool(part_files(path, "exefs"))
-        has_romfs = bool(part_files(path, "romfs"))
-        return (has_exefs and has_romfs, has_exefs, version)
+    if family is not None:
+        matching = []
+        for candidate in usable:
+            pid = npdm_id(exefs_npdm(candidate))
+            if pid is not None and (pid & FAMILY_MASK) == family:
+                matching.append(candidate)
+        if matching:
+            chosen = max(matching, key=lambda c: (completeness(c), c == layer))
+            if chosen != layer:
+                print(f"  {label}: content {chosen.name} carries this title's program id, using it")
+            return chosen
+        print(f"  {label}: no content carries this title's program id")
 
-    return max(usable, key=rank)[1]
+    # Without a base to compare against, the console layout is the only guide:
+    # content 0 sits at the layer root and the others are numbered from 1.
+    # Ranking by completeness here would swap the real update for the patch
+    # program in 1/ just because that one brought a placeholder RomFS along.
+    if layer in usable:
+        return layer
+
+    chosen = max(usable, key=completeness)
+    print(f"  {label}: layer root has no slices, using content {chosen.name}")
+    return chosen
 
 
-def extract_layer(extractor: Extractor, layer: Path, target: Path, label: str) -> None:
-    source = content_dir(layer)
-    if source is None:
-        print(f"  ! {label}: no romfs/exefs slices anywhere, skipped")
-        return
-    if source != layer:
-        print(f"  {label}: using content {source.name} (layer root has no slices)")
+def extract_layer(extractor: Extractor, source: Path, target: Path, label: str) -> None:
     for stem, sub in (("romfs", "romfs"), ("exefs", "exefs")):
         parts = part_files(source, stem)
         if not parts:
             continue
         extractor.extract(parts, target / sub, f"{label}/{stem}")
+
+
+def check_ids(out: Path) -> list[str]:
+    """Verify the extracted bundle the way NSP Box pairs a base with an update."""
+    problems: list[str] = []
+    base = out / "base"
+    base_id = npdm_program_id(base) if base.is_dir() else None
+    updates_root = out / "updates"
+    updates = numeric_dirs(updates_root) if updates_root.is_dir() else []
+
+    print("\nprogram ids (NSP Box ignores the low 13 bits when it pairs them):")
+    print(f"  {'base':<17} {show_id(base_id)}")
+    if base_id is None:
+        # Still list what the updates carry: the id is the one thing this dump
+        # can prove, and it shows whether the right content was picked.
+        for version, layer in updates:
+            print(f"  {'updates/' + str(version):<17} {show_id(npdm_program_id(layer))}")
+        problems.append(
+            "base is missing, so nothing can be packed or checked: NSP Box reads the "
+            "title id from base/exefs/main.npdm and merges every update into it. A base "
+            "can only be dumped from a different application than this one — open "
+            "OunceCake under another title, dump base there, copy that base/ folder into "
+            "this dump directory and run this script again."
+        )
+        return problems
+    if not has_exefs(base):
+        problems.append("base ExeFS is incomplete (needs both main and main.npdm)")
+    elif not has_both(base):
+        problems.append("base has no exefs+romfs pair; NSP Box needs one complete snapshot")
+
+    family = base_id & FAMILY_MASK
+    for version, layer in updates:
+        label = f"updates/{version}"
+        update_id = npdm_program_id(layer)
+        print(f"  {label:<17} {show_id(update_id)}")
+        if update_id is None:
+            problems.append(f"{label}: no exefs/main.npdm, NSP Box cannot identify this update")
+        elif (update_id & FAMILY_MASK) != family:
+            problems.append(
+                f"{label}: program id {show_id(update_id)} is outside the base's family "
+                f"({show_id(family)}). It is a different program, such as the patch program "
+                "of a Switch 2 Edition update, and NSP Box will refuse to merge it."
+            )
+        elif not has_exefs(layer):
+            problems.append(
+                f"{label}: ExeFS is incomplete (needs both main and main.npdm); "
+                "NSP Box cannot use this update"
+            )
+        elif not has_both(layer):
+            print(f"  {label:<17} ExeFS-only update; packing an NSP merges the base RomFS")
+    return problems
 
 
 def main(argv: list[str]) -> int:
@@ -276,15 +414,25 @@ def main(argv: list[str]) -> int:
     latest = args.latest_only and not args.all_versions
     plan: list[tuple[str, Path, Path]] = []
 
-    if base_dir.is_dir() and (part_files(base_dir, "romfs") or part_files(base_dir, "exefs")):
-        plan.append(("base", base_dir, Path("base")))
-    else:
-        bases = numeric_dirs(base_dir) if base_dir.is_dir() else []
-        if bases:
-            version, path = bases[-1]
-            if len(bases) > 1:
-                print(f"base: old layout has {len(bases)} version folders, flattening to v{version}")
-            plan.append((f"base (v{version})", path, Path("base")))
+    # The base fixes the program-id family every update is checked against, so
+    # its source directory has to be known before the updates are planned.
+    base_label = "base"
+    base_source = None
+    if base_dir.is_dir():
+        if part_files(base_dir, "romfs") or part_files(base_dir, "exefs"):
+            base_source = base_dir
+        else:
+            bases = numeric_dirs(base_dir)
+            if bases:
+                version, path = bases[-1]
+                if len(bases) > 1:
+                    print(f"base: old layout has {len(bases)} version folders, flattening to v{version}")
+                base_label = f"base (v{version})"
+                base_source = path
+    if base_source is not None:
+        plan.append((base_label, base_source, Path("base")))
+    base_id = npdm_id(exefs_npdm(base_source)) if base_source else None
+    family = base_id & FAMILY_MASK if base_id is not None else None
 
     updates = numeric_dirs(updates_dir) if updates_dir.is_dir() else []
     if latest and len(updates) > 1:
@@ -292,7 +440,12 @@ def main(argv: list[str]) -> int:
         print(f"updates: keeping only v{updates[-1][0]}, dropping {dropped}")
         updates = updates[-1:]
     for version, path in updates:
-        plan.append((f"updates/{version}", path, Path("updates") / str(version)))
+        label = f"updates/{version}"
+        source = choose_source(path, family, label)
+        if source is None:
+            print(f"  ! {label}: no romfs/exefs slices, skipped")
+            continue
+        plan.append((label, source, Path("updates") / str(version)))
 
     if dlc_dir.is_dir():
         for dlc in sorted(dlc_dir.iterdir()):
@@ -302,7 +455,7 @@ def main(argv: list[str]) -> int:
                 print(f"dlc: {dlc.name} is not a 16 digit title id, skipped")
                 continue
             layers: list[tuple[int, Path, str]] = []
-            direct = content_dir(dlc)
+            direct = dlc if (part_files(dlc, "romfs") or part_files(dlc, "exefs")) else None
             if direct is not None and not numeric_dirs(dlc):
                 layers.append((0, direct, "dlc"))
             else:
@@ -320,7 +473,12 @@ def main(argv: list[str]) -> int:
                 print(f"dlc {dlc.name}: keeping v{newest[0]} ({newest[2]})")
                 layers = [newest]
             for version, path, kind in layers:
-                plan.append((f"dlc/{dlc.name}/{version} ({kind})", path, Path("dlc") / dlc.name / str(version)))
+                label = f"dlc/{dlc.name}/{version} ({kind})"
+                source = choose_source(path, None, label)
+                if source is None:
+                    print(f"  ! {label}: no romfs/exefs slices, skipped")
+                    continue
+                plan.append((label, source, Path("dlc") / dlc.name / str(version)))
 
     if not plan:
         raise SystemExit("nothing to extract")
@@ -356,11 +514,11 @@ def main(argv: list[str]) -> int:
         for line in extractor.skipped[:20]:
             print("  ", line)
 
-    for required in (out / "base" / "exefs" / "main.npdm", out / "base" / "exefs" / "main"):
-        if not required.is_file():
-            print(f"\n! missing {required.relative_to(out).as_posix()}")
-            print("  NSP Box reads the title id from exefs/main.npdm and needs one complete")
-            print("  ExeFS+RomFS snapshot as the base. Check dump.log for a skipped base layer.")
+    problems = check_ids(out)
+    if problems:
+        print("\n! this bundle will not pack the way NSP Box expects:")
+        for line in problems:
+            print(f"  - {line}")
 
     print("\nnext: NSP Box 4.0 -> NUP Tools -> Folder -> NUP, choose this folder.")
     return 0

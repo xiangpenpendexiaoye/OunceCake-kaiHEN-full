@@ -47,12 +47,23 @@ Result oz_mount_romfs(const char *content_path, u8 attributes, u8 content_type)
         .out_num_objects = 1,
         .out_objects = &storage.s,
     );
-    if (R_FAILED(rc))
+    if (R_FAILED(rc)) {
+        dump_log("Open RomFS storage failed for %s: %08x\n", path, (unsigned)rc);
         return rc;
+    }
 
     rc = romfsMountFromStorage(storage, 0, "game");
-    if (R_FAILED(rc))
+    if (R_FAILED(rc)) {
+        /* Distinguishes "the storage could not be opened" from "the storage
+         * opened but holds no readable RomFS" — the second one is expected for
+         * a code-only patch program, which simply has no RomFS section.
+         * The storage handle belongs to us, so it has to be closed here: a
+         * leaked handle per attempt is both a session limit and a likely
+         * reason the next attempt of the same content fails again. */
+        dump_log("Read RomFS header failed for %s: %08x\n", path, (unsigned)rc);
+        serviceClose(&storage.s);
         return rc;
+    }
     romfs_mounted = true;
     return 0;
 }

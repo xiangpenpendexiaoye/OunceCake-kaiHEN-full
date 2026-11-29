@@ -248,6 +248,28 @@ static int collect(u64 title, u8 meta_type, OzRecord *out, int max)
     return found;
 }
 
+/* Builds "group" or "group/<slot>". Written with memcpy rather than snprintf:
+ * the layer lives in the same static plan the group name is derived from, and
+ * GCC's -Wrestrict cannot see that they never overlap once inlined. */
+static void layer_path(char *out, size_t size, const char *group, unsigned slot)
+{
+    size_t length = strlen(group);
+    if (length >= size)
+        length = size - 1;
+    memcpy(out, group, length);
+    if (slot)
+        snprintf(out + length, size - length, "/%u", slot);
+    else
+        out[length] = 0;
+}
+
+/* NSP Box needs a RomFS in the base; an update can be code-only, and the NUP
+ * packer merges the base RomFS when it builds an NSP. */
+static bool is_base_group(const char *group)
+{
+    return !strncmp(group, "base", 4) && (group[4] == 0 || group[4] == '/');
+}
+
 static int add_layers(OzPlan *plan, const OzRecord *record, const char *group)
 {
     OzContent contents[OZ_MAX_CONTENTS];
@@ -262,11 +284,21 @@ static int add_layers(OzPlan *plan, const OzRecord *record, const char *group)
         return -1;
     }
 
-    bool split = count > 1;
-    if (split)
-        dump_log("%s has %d contents: the first is written to '%s', the rest to "
-                 "numbered subdirectories. NSP Box reads only the first.\n",
+    /* Only one content can sit at the layer root, because NSP Box reads
+     * exefs/ and romfs/ there and nowhere else. Which one belongs there cannot
+     * be settled at this point: asking fsGetProgramId for every content first
+     * opens each of them, and on a game card the filesystem service keeps the
+     * code mount, which then stalls the first RomFS mount of the very content
+     * that was probed (observed as a run that dies right after planning).
+     * The PC-side converter reads the NPDM ids from the dumped ExeFS instead
+     * and promotes the content that matches the title, so the order written
+     * here only has to be stable, not already correct. */
+    if (count > 1)
+        dump_log("%s has %d contents: content 0 goes to '%s', the rest to numbered "
+                 "subdirectories. tools/dump_to_nspbox.py promotes the content whose "
+                 "NPDM program id matches the title.\n",
                  group, count, group);
+
     for (int i = 0; i < count; ++i) {
         if (plan->count >= OZ_MAX_LAYERS) {
             dump_log("Too many contents to dump; stopping the plan here\n");
@@ -274,20 +306,19 @@ static int add_layers(OzPlan *plan, const OzRecord *record, const char *group)
         }
         OzLayer *layer = &plan->layers[plan->count++];
         memset(layer, 0, sizeof(*layer));
-        /* The first content always sits at the group root: NSP Box only
-           recognises a base/update/DLC folder that directly contains
-           exefs/ or romfs/. Extra Program/Data contents stay numbered. */
-        if (split && i > 0)
-            snprintf(layer->path, sizeof(layer->path), "%s/%u", group, (unsigned)i);
-        else
-            snprintf(layer->path, sizeof(layer->path), "%s", group);
-        snprintf(layer->name, sizeof(layer->name), "%s", layer->path);
+        layer_path(layer->path, sizeof(layer->path), group, (unsigned)i);
+        layer_path(layer->name, sizeof(layer->name), group, (unsigned)i);
         layer->version = record->version;
         layer->storage = record->storage;
         layer->content_type = contents[i].content_type;
         layer->attributes = contents[i].attributes;
         layer->program = contents[i].content_type == NcmContentType_Program;
+        layer->romfs_required = is_base_group(group);
         layer->content = contents[i];
+        dump_log("%s content %d: %s\n", group, i,
+                 contents[i].content_type == NcmContentType_Program
+                     ? "program (exefs, maybe romfs)"
+                     : "data (romfs)");
     }
     return 0;
 }
@@ -414,14 +445,38 @@ static int build_plan(u64 title, const OzScope *scope, OzPlan *plan)
     return plan->count > 0 ? 0 : -1;
 }
 
+/* The RomFS mount goes through the filesystem service the same way the ExeFS
+ * one goes through the loader; it fails intermittently on a fresh title key and
+ * after a long content-manager session. Each retry drops the storage handle
+ * first, which is what made the previous attempt fail in the first place. */
+#define ROMFS_MOUNT_ATTEMPTS 5
+
 static Result mount_romfs(const OzLayer *layer, const char *content_path)
 {
-    Result rc = oz_mount_romfs(content_path, layer->attributes, layer->content_type);
-    Result canonical = rc & 0x3fffff;
-    /* The console never had to hand out this title key before; ask ES once. */
-    if (R_FAILED(rc) && (canonical == 0x7d802 || canonical == 0x320002)) {
-        if (R_SUCCEEDED(oz_es_prepare(layer->storage, &layer->content)))
-            rc = oz_mount_romfs(content_path, layer->attributes, layer->content_type);
+    Result rc = 0;
+    for (int attempt = 1; attempt <= ROMFS_MOUNT_ATTEMPTS; ++attempt) {
+        /* Logged before the call: if the FS command inside never returns, the
+         * log stops here and that is the whole diagnosis. */
+        dump_log("RomFS attempt %d/%d for %s\n", attempt, ROMFS_MOUNT_ATTEMPTS,
+                 layer->path);
+        rc = oz_mount_romfs(content_path, layer->attributes, layer->content_type);
+        if (R_SUCCEEDED(rc))
+            return 0;
+
+        u32 canonical = rc & 0x3fffff;
+        bool es_prepared = false;
+        /* The console never had to hand out this title key before; ask ES once. */
+        if ((canonical == 0x7d802 || canonical == 0x320002) &&
+            R_SUCCEEDED(oz_es_prepare(layer->storage, &layer->content)))
+            es_prepared = true;
+
+        if (attempt < ROMFS_MOUNT_ATTEMPTS) {
+            dump_log("RomFS attempt %d/%d failed: %08x (%s)%s; retrying with a fresh storage\n",
+                     attempt, ROMFS_MOUNT_ATTEMPTS, (unsigned)rc, oz_result_name(rc),
+                     es_prepared ? " after ES prepare" : "");
+            oz_unmount_romfs();
+            svcSleepThread(200000000ULL);
+        }
     }
     return rc;
 }
@@ -459,7 +514,10 @@ static Result mount_code(const OzLayer *layer, const char *content_path, u64 pro
     return rc;
 }
 
-static int dump_layer(const OzLayer *layer, const char *root)
+/* Returns 0 for a complete layer, 1 for an ExeFS-only one (a code-only update,
+ * which the NUP packer accepts because nup_to_nsp merges the base RomFS), and
+ * -1 when nothing usable was written. */
+static int dump_layer(OzLayer *layer, const char *root)
 {
     char directory[FS_MAX_PATH];
     if (snprintf(directory, sizeof(directory), "%s/%s", root, layer->path) >= (int)sizeof(directory)) {
@@ -479,54 +537,76 @@ static int dump_layer(const OzLayer *layer, const char *root)
         return -1;
     }
 
+    char destination[FS_MAX_PATH];
     uint64_t now = armTicksToNs(armGetSystemTick());
+    bool exefs_done = false;
+
+    /* ExeFS first. It is the half NSP Box needs to identify the layer, and it
+     * is also the half that survives when the RomFS of the same content cannot
+     * be read: a patch program can be code-only, and romfsMountFromStorage has
+     * no way to report that other than IoError. Mounting the RomFS first, as
+     * this used to, threw away a perfectly good ExeFS whenever that happened. */
+    if (layer->program) {
+        u64 program_id = 0;
+        rc = oz_program_id(content_path, layer->attributes, &program_id);
+        if (R_FAILED(rc)) {
+            oz_log_result("Identify program id", rc);
+            dump_log("%s: program id is unavailable, ExeFS is skipped\n", layer->path);
+        } else {
+            layer->program_id = program_id;
+            snprintf(stage_text, sizeof(stage_text), "%02u/%02u %.88s exefs",
+                     layer_position, layer_total, layer->name);
+            now = armTicksToNs(armGetSystemTick());
+            rc = mount_code(layer, content_path, program_id);
+            if (R_FAILED(rc)) {
+                oz_log_result("Mount ExeFS", rc);
+                dump_log("%s: ExeFS could not be mounted\n", layer->path);
+            } else {
+                snprintf(destination, sizeof(destination), "%s/exefs.tar", directory);
+                dump_log("Packing ExeFS -> %s.part000000\n", destination);
+                ui_begin(stage_text, directory, now);
+                present();
+                if (archive_tree("code:/", destination, report_progress)) {
+                    oz_unmount_exefs();
+                    return -1;
+                }
+                oz_unmount_exefs();
+                exefs_done = true;
+            }
+        }
+    }
+
     snprintf(stage_text, sizeof(stage_text), "%02u/%02u %.88s romfs",
              layer_position, layer_total, layer->name);
+    now = armTicksToNs(armGetSystemTick());
     rc = mount_romfs(layer, content_path);
     if (R_FAILED(rc)) {
         oz_log_result("Mount RomFS", rc);
-        return -1;
-    }
-    char destination[FS_MAX_PATH];
-    snprintf(destination, sizeof(destination), "%s/romfs.tar", directory);
-    dump_log("Packing RomFS -> %s.part000000\n", destination);
-    ui_begin(stage_text, directory, now);
-    present();
-    if (archive_tree("game:/", destination, report_progress)) {
+        layer->romfs_missing = true;
+        dump_log("%s: no readable RomFS after %d attempts; %s\n", layer->path,
+                 ROMFS_MOUNT_ATTEMPTS,
+                 layer->romfs_required
+                     ? "the base needs one, so this layer is skipped"
+                     : "the ExeFS alone is still usable, NSP Box merges the base RomFS");
+    } else {
+        snprintf(destination, sizeof(destination), "%s/romfs.tar", directory);
+        dump_log("Packing RomFS -> %s.part000000\n", destination);
+        ui_begin(stage_text, directory, now);
+        present();
+        if (archive_tree("game:/", destination, report_progress)) {
+            oz_unmount_romfs();
+            return -1;
+        }
         oz_unmount_romfs();
-        return -1;
     }
-    oz_unmount_romfs();
 
-    if (!layer->program)
-        return 0;
-
-    u64 program_id = 0;
-    rc = oz_program_id(content_path, layer->attributes, &program_id);
-    if (R_FAILED(rc)) {
-        oz_log_result("Identify program id", rc);
-        dump_log("RomFS is packed; ExeFS was skipped for this layer.\n");
+    if (layer->program && !exefs_done)
         return -1;
-    }
-    snprintf(stage_text, sizeof(stage_text), "%02u/%02u %.88s exefs",
-             layer_position, layer_total, layer->name);
-    now = armTicksToNs(armGetSystemTick());
-    rc = mount_code(layer, content_path, program_id);
-    if (R_FAILED(rc)) {
-        oz_log_result("Mount ExeFS", rc);
-        dump_log("RomFS is packed; ExeFS was skipped for this layer.\n");
+    if (!layer->program && layer->romfs_missing)
         return -1;
-    }
-    snprintf(destination, sizeof(destination), "%s/exefs.tar", directory);
-    dump_log("Packing ExeFS -> %s.part000000\n", destination);
-    ui_begin(stage_text, directory, now);
-    present();
-    if (archive_tree("code:/", destination, report_progress)) {
-        oz_unmount_exefs();
+    if (layer->romfs_required && layer->romfs_missing)
         return -1;
-    }
-    oz_unmount_exefs();
-    return 0;
+    return layer->romfs_missing ? 1 : 0;
 }
 
 static void collect_titles(OzTitle *titles, int *count)
@@ -658,7 +738,8 @@ static int run_dump(void)
     if (manifest) {
         fprintf(manifest, "# OunceCake layer dump\napplication %016" PRIx64 "\n"
                            "scope base=%d updates=%d dlc=%d dlc-updates=%d\n"
-                           "# NSP Box layout; each layer line ends with its content version\n",
+                           "# NSP Box layout; each layer line ends with its content version,\n"
+                           "# followed by the NPDM program id when the content is a program\n",
                 title->id, scope.base, scope.updates, scope.dlc, scope.data_patches);
         fflush(manifest);
     } else {
@@ -667,13 +748,20 @@ static int run_dump(void)
 
     unsigned dumped = 0;
     for (int i = 0; i < plan.count; ++i) {
-        const OzLayer *layer = &plan.layers[i];
+        OzLayer *layer = &plan.layers[i];
         layer_position = (unsigned)i + 1;
-        if (dump_layer(layer, title_dir) == 0) {
+        int layer_status = dump_layer(layer, title_dir);
+        if (layer_status >= 0) {
             ++dumped;
-            dump_log("Layer done: %s\n", layer->path);
-            if (manifest)
-                fprintf(manifest, "ok   %s v%u\n", layer->name, layer->version);
+            dump_log("Layer done: %s%s\n", layer->path,
+                     layer_status ? " (ExeFS only)" : "");
+            if (manifest && layer->program_id)
+                fprintf(manifest, "%s %s v%u npdm %016" PRIx64 "\n",
+                        layer_status ? "part" : "ok  ", layer->name,
+                        layer->version, layer->program_id);
+            else if (manifest)
+                fprintf(manifest, "%s %s v%u\n", layer_status ? "part" : "ok  ",
+                        layer->name, layer->version);
         } else {
             ++layer_skipped;
             dump_log("Layer skipped: %s\n", layer->path);

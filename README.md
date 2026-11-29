@@ -114,12 +114,20 @@ patch version is bumped by one in the directory name; the real version is kept
 in `manifest.txt`.
 
 A record that holds more than one Program or Data content — multi-program titles,
-or a DLC that ships several data archives — writes the first content at the
-layer root and the rest in numbered subdirectories, e.g.
-`base/1/romfs.tar.part000000` (NSP Box only reads the first one). `manifest.txt`
-records `ok` or `skip` plus the content version for every planned layer, e.g.
-`ok base v917504`, so a PC-side script can tell what is complete without
-unpacking anything.
+or a DLC that ships several data archives — can only put one of them at the layer
+root, because NSP Box reads `exefs/` and `romfs/` there and nowhere else. Content
+0 goes to the root and the rest to a numbered subdirectory such as
+`base/1/romfs.tar.part000000`. `manifest.txt` records `ok`, `part` or `skip`,
+the content version, and the NPDM id for program contents, e.g.
+`ok   base v0 npdm 0100F2C0115B6000`.
+
+Which content belongs at the root is settled on the PC side. The dumper cannot
+ask for every content's program id before dumping, because opening all of them
+before mounting any leaves the filesystem service holding a code mount, and the
+first RomFS mount after that never returns. `tools/dump_to_nspbox.py` reads the
+NPDM ids back out of the dumped ExeFS and promotes the content that matches the
+title, so a layer whose root happens to be the separate patch program a Switch 2
+Edition update carries (`0400...`) still comes out right.
 
 ### Packing a nup (NSP Box 4.0)
 
@@ -137,6 +145,15 @@ The result goes to `<dump directory>-nspbox/`; pick it in NSP Box under
 that used `base/<version>/` and `dlc/<id>/updates/<version>/`. Every version is
 kept by default; pass `--latest-only` to keep only the newest one.
 
+- The dump keeps every content of a record, so the script first picks the one
+  whose NPDM program id belongs to the base's family and extracts it into the
+  layer root. It then prints the base id and every update id — masked like NSP
+  Box — and reports a layer it cannot pair.
+- Content 0 always sits at the layer root and the rest are numbered from 1, so
+  there is no `0/` directory. When the dump has no base (a base can only come
+  from another application), the script cannot check the ids and trusts that
+  layout instead of ranking contents by completeness; an update whose RomFS is
+  missing is reported as ExeFS-only, which NSP Box accepts.
 - NSP Box reads the title ID from `exefs/main.npdm`, so the base ExeFS must be
   complete. Failed layers are recorded as `skip` in `dump.log` and `manifest.txt`.
 - Add-on base and patch versions both enter the nup as separate packages;
@@ -266,6 +283,18 @@ rejected session (and preparing the title key through ES again when needed).
 `dump.log` records every `ExeFS attempt n/5`; a layer is only marked `skip`
 after all five fail. If a layer keeps failing, check the kaiHEN version and
 try the dump again.
+
+RomFS mounts get the same treatment: up to 5 attempts, 200 ms apart, with the
+filesystem storage handle closed before each retry, because a leaked handle is
+what makes the next attempt of the same content fail in the first place. The
+ExeFS is dumped **before** the RomFS: it is the half that identifies a layer, and
+a patch program can be code-only, in which case `romfsMountFromStorage` can only
+answer `IoError` (`0x1559`). Such an update is written as `part` — ExeFS only —
+which NSP Box accepts, because packing an NSP merges the base RomFS into the
+update. The base itself still needs a RomFS; without one that layer is `skip`.
+`dump.log` records every `RomFS attempt n/5` and whether the storage or the
+RomFS header was the step that failed, so a mount that never returns is visible
+as a final attempt line with no result after it.
 
 ### Screen and log
 
