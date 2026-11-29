@@ -1,5 +1,75 @@
 # OunceCake
 
+**中文说明（本 fork 新增）**
+
+上游 OunceCake 是一套 **PC 端工具**：在电脑上跑 Node 脚本，通过 FTP/RPC 连接主机，把游戏内容挂载后合成一棵目录树再导出。本 fork 在它的基础上新增了一个 **在主机上直接运行的 NRO**（`kaihen/`），不依赖电脑，能读取**任意已安装应用**——卡带、机身内存、SD 卡上的数字版——并把该标题的每一层内容分别打包。
+
+一句话区别：上游**合成**（把更新叠在本体上给你看一棵树），本 fork **分层**（本体、更新、DLC、DLC 补丁各自独立成套）。
+
+### 与上游的能力对照
+
+| 能力 | 上游 OunceCake（PC + FTP/RPC） | 本 fork 的 kaiHEN NRO |
+|---|---|---|
+| 运行位置 | PC 端 Node 进程，需连主机 | 主机内 NRO，全程离线 |
+| 卡带本体 | 支持 | 支持（**唯一在真机验证过的路径**） |
+| 更新（Update） | 与本体合成后导出 | 每个已安装版本各自一套 |
+| DLC | 与本体合成后导出 | 每个追加标题各自一套 |
+| DLC 补丁 | 合成 | 作为 `dlc/<id>/updates/` 独立导出 |
+| 数字版 / 机身内存 | 支持 | 实验性，依赖 ES 放行标题密钥 |
+| 输出形态 | 一棵合成树 | 分层 TAR，附 `manifest.txt` 记录每层 ok/skip |
+
+为什么不做合成：把 update 叠到 base 上、把 DLC 补丁叠到 DLC 上，靠的是活进程里改 FS 内存状态（上游 `engine/program.cjs`、`engine/fs-context.cjs`、`engine/dlc.cjs`）。NRO 里没有那个被 attach 的游戏进程可打补丁，而导出工具本身也只需要每层的原始分区。所以这里每层单独挂载、单独打包，互不覆盖。
+
+### 产物目录结构
+
+```
+sdmc:/switch/OunceCake/dumps/0100000000010000/   ← 应用 title id（重试自动加 -001）
+├── manifest.txt                        每层 ok / skip 的结果，PC 端脚本可直接读
+├── base/
+│   └── 65536/                          ← 版本号（十进制）
+│       ├── romfs.tar.part000000
+│       └── exefs.tar.part000000
+├── updates/
+│   ├── 65536/
+│   │   └── {romfs,exefs}.tar.partNNNNNN
+│   └── 131072/                         ← 装了几个版本就有几个目录
+└── dlc/
+    └── 0100000000010001/               ← DLC 自己的 title id（本体 id + 序号）
+        ├── 65536/
+        │   └── {romfs,exefs}.tar.partNNNNNN
+        └── updates/
+            └── 65536/                  ← DLC 的补丁，和 DLC 本体分开
+                └── {romfs,exefs}.tar.partNNNNNN
+```
+
+一个内容记录里若有多个 Program 或 Data 内容（多程序标题、带多份数据档案的 DLC），会自动加一层编号子目录，例如 `base/65536/0/romfs.tar.part000000`。
+
+### 源码模块与上游的对应关系
+
+| 本 fork 文件 | 职责 | 上游对应 |
+|---|---|---|
+| `kaihen/source/oz_ncm.c` | 跨 NAND / SD / 卡带枚举 base、update、DLC、DLC 补丁的记录与内容 | `engine/content.cjs` 的 `discover*` / `resolveContent` |
+| `kaihen/source/oz_mount.c` | 挂 RomFS（fs type 1=Program、6=Data）与 ExeFS（经 kaiHEN loader root，任意 storage） | `engine/program.cjs`、原 `card.c`/`romfs.c`/`exefs.c` |
+| `kaihen/source/oz_es.c` | 挂载失败时向 ES 申请标题密钥（content storage cmd 20 → ES cmd 503） | `engine/program.cjs` 的 `prepareInstalledLicense` |
+| `kaihen/source/main.c` | 规划分层、逐层挂载打包、失败软跳过、写 manifest | `engine/dlc.cjs` + `fs-context.cjs` 的编排逻辑 |
+| `kaihen/source/ui.c` | 标题屏（含来源 storage）、范围勾选屏、进度屏 | — |
+
+### 使用
+
+1. 把 `ouncecake-card.nro` 放到 `sdmc:/switch/`，从 kaiHEN 的 hbmenu 启动（**需 kaiHEN 20261117b 或更新**，ExeFS 依赖 HEN protocol 7 的 loader-root 交接）。
+2. 第一屏选标题，会标注它来自卡带 / NAND / SD；第二屏勾选要导出的层（`BASE`、`UPDATES`、`DLC` 默认开，`DLC UPDATES` 默认关）。A 切换勾选，Plus 开始，B 返回。
+3. 某一层读不出来只会记 `skip` 并继续，不会让整次导出白跑。结束后到 PC 上拼接分卷：`cat romfs.tar.part* | tar -xf - -C romfs`。
+
+构建：`DEVKITPRO=/path/to/devkitpro make -C kaihen`（需 [ounce-devkit](https://github.com/ouncebrew/ounce-devkit) 20261117 与 devkitPro 的 `switch-libarchive`）。
+
+### 已知限制
+
+- **只有卡带本体在真机跑通过。** 更新、DLC、数字版三条路径按上游逻辑移植，尚未在主机上验证，首次使用请当作实验并回看 `dump.log`。
+- 数字版能否挂载取决于 ES 是否接受来自 homebrew 的密钥请求。若被拒（`0x1491` / `0x691` 一类），该层记 `skip`，其余层继续；上游那套「导出 rights context」的办法需要应用身份与账号枚举，homebrew 拿不到，故未移植。
+- 分卷是同一个归档的连续切片，必须全部拷回 PC 后按顺序 `cat`，不能单独解压。
+
+---
+
 (`ozdumptool` if you're ***lame*** and ***boring***) 
 
 Tool to dump unencrypted romFS and exeFS for Switch 2 games, updates and DLC.
