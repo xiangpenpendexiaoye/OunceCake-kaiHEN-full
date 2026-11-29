@@ -22,7 +22,7 @@
 #define NAME_BYTES (NAME_WIDTH * 3 + 1)
 #define LOG_BYTES 200
 
-enum Screen { Status, Selection, Scope, Copying, Finished };
+enum Screen { Status, Selection, Scope, Copying, Finished, About };
 
 /* Buttons carry both languages; button() picks one with t(). */
 typedef struct {
@@ -37,6 +37,8 @@ static const Button begin = {864,504,368,88,UiStart,"Start [Plus]","开始 [Plus
 static const Button back = {48,620,224,64,UiBack,"Back [B]","返回 [B]"};
 static const Button cancel = {1032,574,200,72,UiBack,"Cancel [B]","取消 [B]"};
 static const Button done = {944,620,288,64,UiBack,"Homebrew [B]","返回菜单 [B]"};
+static const Button about_open = {1016,620,216,64,UiAbout,"About","关于"};
+static const Button about_close = {944,620,288,64,UiBack,"Back [B]","返回 [B]"};
 
 #define ROW_X 72
 #define ROW_Y 196
@@ -264,7 +266,8 @@ void ui_render(uint32_t *pixels, unsigned stride)
                             "重试会自动换一个新目录。"),MUTED);
         button(&start,PINK);
         button(&back,PAPER);
-        text(320,644,1,50,t("Touch a button, or use Up / Down / A / B.",
+        button(&about_open,PAPER);
+        text(320,644,1,42,t("Touch a button, or use Up / Down / A / B.",
                              "点按钮，或用 上/下/A/B 键。"),MUTED);
     } else if (view.screen == Scope) {
         round_rect(48,152,1184,300,24,PAPER);
@@ -327,6 +330,36 @@ void ui_render(uint32_t *pixels, unsigned stride)
         text(1032,654,1,12,t("No resume.","不支持续传。"),MUTED);
         text(48,686,1,74,t("SD-only log: /switch/OunceCake/dump.log",
                             "只写入 SD 的日志：/switch/OunceCake/dump.log"),MUTED);
+    } else if (view.screen == About) {
+        /* The author name is localized; everything below is a proper noun. */
+        static const char *const label[][2] = {
+            { "Author", "作者" },
+            { "Original app", "原始应用" },
+            { "kaiHEN fork", "kaiHEN 版本" },
+            { "Homebrew env", "自制环境" },
+            { "License", "许可" },
+        };
+        static const char *const value[] = {
+            NULL, /* filled by t() below */
+            "OunceCake - misshexa66",
+            "OunceCake-kaiHEN - P529",
+            "kaiHEN - ouncebrew",
+            "GPLv2",
+        };
+        round_rect(48,152,1184,332,24,PAPER);
+        text(80,176,1,40,t("ABOUT","关于"),BERRY);
+        for (int i = 0; i < 5; ++i) {
+            int y = 228 + i * 48;
+            text(80, y, 1, 18, t(label[i][0], label[i][1]), MUTED);
+            text(300, y, 1, 54, i == 0 ? t("yetoo", "香喷喷的小野野") : value[i], INK);
+        }
+        round_rect(48,504,1184,84,20,MINT);
+        text(72,522,1,64,t("Thanks to the authors of OunceCake and kaiHEN.",
+                            "感谢上游 OunceCake 与 kaiHEN 的作者。"),INK);
+        text(72,556,1,64,t("This fork only adds on-console layer dumping.",
+                            "本 fork 只增加了机内分层导出。"),MUTED);
+        button(&about_close,PINK);
+        text(48,686,1,60,"github.com/yetoo123/OunceCake-kaiHEN-full",MUTED);
     } else {
         round_rect(48,152,1184,128,24,view.screen==Finished&&!view.status?MINT:PINK);
         const char *heading=view.screen==Status?view.heading:
@@ -360,7 +393,7 @@ static bool contains(const Button *b,int x,int y)
 static UiAction hit(int x,int y)
 {
     if(view.screen==Selection) {
-        const Button *buttons[]={&previous,&next,&start,&back};
+        const Button *buttons[]={&previous,&next,&start,&back,&about_open};
         for(unsigned i=0;i<sizeof(buttons)/sizeof(*buttons);++i)
             if(contains(buttons[i],x,y)) return buttons[i]->action;
     } else if(view.screen==Scope) {
@@ -375,6 +408,7 @@ static UiAction hit(int x,int y)
         if(contains(&back,x,y)) return UiBack;
     } else if(view.screen==Copying&&contains(&cancel,x,y)) return UiBack;
     else if(view.screen==Finished&&contains(&done,x,y)) return UiBack;
+    else if(view.screen==About&&contains(&about_close,x,y)) return UiBack;
     return UiNone;
 }
 
@@ -467,6 +501,11 @@ void ui_scope_select(int row)
 int ui_scope_selected(void)
 {
     return view.scope_selected;
+}
+
+void ui_about(void)
+{
+    view.screen=About;
 }
 
 void ui_begin(const char *stage,const char *destination,uint64_t now_ns)

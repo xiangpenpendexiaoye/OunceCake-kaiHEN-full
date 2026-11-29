@@ -78,7 +78,7 @@ sdmc:/switch/OunceCake/dumps/<应用 id>[-NNN]/
 
 [![选择要导出的标题](docs/screenshots/zh-1-title.png)](docs/screenshots/zh-1-title.png)
 
-第一屏列出所有已安装应用，并标注它装在哪里（机身内存 / SD 卡 / 游戏卡）。点 `< 上一页` / `下一页 >` 翻页，或用方向键加 A 确认。
+第一屏列出所有已安装应用，并标注它装在哪里（机身内存 / SD 卡 / 游戏卡）。点 `< 上一页` / `下一页 >` 翻页，或用方向键加 A 确认。右下角的 `关于` 按钮（或手柄的 Minus 键）打开关于页。
 
 **② 选择导出范围**
 
@@ -98,6 +98,12 @@ sdmc:/switch/OunceCake/dumps/<应用 id>[-NNN]/
 
 绿色横幅「全部打包完成！」即成功；粉色「导出已停止」表示中途失败或主动按了 B，已写出的分卷会保留。底部显示输出目录，按 B 返回 hbmenu。
 
+**⑤ 关于**
+
+[![关于与致谢](docs/screenshots/zh-5-about.png)](docs/screenshots/zh-5-about.png)
+
+从标题屏点 `关于` 或按 Minus 进入，列出作者、原始应用、本 fork、运行时环境与许可，并致谢上游 `OunceCake`（misshexa66）、`OunceCake-kaiHEN`（P529）和 `kaiHEN`（ouncebrew）的作者。按 B 返回。
+
 #### 按键
 
 | 按键 | 作用 |
@@ -105,6 +111,7 @@ sdmc:/switch/OunceCake/dumps/<应用 id>[-NNN]/
 | 方向键 | 在标题 / 勾选项之间移动 |
 | A | 确认标题、切换勾选 |
 | Plus | 开始导出 |
+| Minus | 在标题屏打开「关于」 |
 | B | 返回上一屏、中止导出 |
 | 触摸 | 屏幕上所有按钮和整行勾选项都可直接点 |
 
@@ -192,7 +199,9 @@ OunceCake 以 GPLv2 条款授权（因为它借用了 [Atmosphere](https://githu
 
 ## 资源与致谢
 
+- 本 fork 的作者：**香喷喷的小野野**（`yetoo` / Gitee `yetoo123`）：在机内分层导出、中文界面与文档。
 - [OunceCake](https://github.com/misshexa66/OunceCake)（misshexa66）：原始导出器、它的卡带挂载布局，以及下文记录的 FTP/RPC 工具。
+- [OunceCake-kaiHEN](https://github.com/P529/OunceCake-kaiHEN)（P529）：本 fork 直接基于的 kaiHEN 版本，`engine/` 与卡带导出逻辑来自这里。
 - [kaiHEN](https://github.com/ouncebrew/kaihen) 及其 `libkaihen` 协议：homebrew 环境，以及 ExeFS 使用的 loader-root 交接。
 - [ounce-devkit](https://github.com/ouncebrew/ounce-devkit)、[libounce](https://github.com/ouncebrew/libounce) 与 [libnx](https://github.com/switchbrew/libnx)：Switch 2 工具链与库。
 - [devkitPro](https://devkitpro.org)：devkitA64、newlib 与 Switch 的 portlibs。

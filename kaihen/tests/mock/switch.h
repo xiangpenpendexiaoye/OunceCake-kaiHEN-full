@@ -208,6 +208,7 @@ enum {
     HidNpadButton_Left = 1u << 4,
     HidNpadButton_Right = 1u << 5,
     HidNpadButton_Plus = 1u << 6,
+    HidNpadButton_Minus = 1u << 7,
 };
 
 void padConfigureInput(u32 max_players, u64 style_set);

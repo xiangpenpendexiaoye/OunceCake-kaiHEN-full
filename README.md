@@ -49,8 +49,12 @@ This is not legal advice.
 
 ## Resources and credits
 
+- This fork: **yetoo** (香喷喷的小野野, Gitee `yetoo123`): on-console layer
+  dumping, the Chinese UI and the documentation.
 - [OunceCake](https://github.com/misshexa66/OunceCake) by misshexa66: the original
   dumper, its game-card mount layout, and the FTP/RPC tool documented below.
+- [OunceCake-kaiHEN](https://github.com/P529/OunceCake-kaiHEN) by P529: the kaiHEN
+  version this fork is based on; `engine/` and the cartridge layout come from here.
 - [kaiHEN](https://github.com/ouncebrew/kaihen) and its `libkaihen` protocol:
   the homebrew environment and loader-root handoff used for ExeFS.
 - [ounce-devkit](https://github.com/ouncebrew/ounce-devkit),
@@ -120,7 +124,8 @@ shows Chinese, everything else English. The English screens below
 
 The first screen lists every installed application with the storage it lives on
 (internal memory, SD card or game card). Tap `< Prev` / `Next >`, or use the D-pad
-and A.
+and A. The `About` button at the bottom right (or the Minus button) opens the
+about screen.
 
 **2. Pick what to dump**
 
@@ -148,6 +153,15 @@ A green banner reading "All packed!" means success. The pink "Copy stopped" mean
 the run failed or B was pressed; whatever was already written stays. The output
 directory is shown at the bottom, and B returns to hbmenu.
 
+**5. About**
+
+[![About screen](docs/screenshots/en-5-about.png)](docs/screenshots/en-5-about.png)
+
+Reach it from the title screen with the `About` button or the Minus button. It
+names the author, the original app, this fork, the runtime and the licence, and
+credits the authors of OunceCake (misshexa66), OunceCake-kaiHEN (P529) and
+kaiHEN (ouncebrew). B goes back.
+
 #### Buttons
 
 | Input | Action |
@@ -155,6 +169,7 @@ directory is shown at the bottom, and B returns to hbmenu.
 | D-pad | Move between titles or toggle rows |
 | A | Confirm a title, toggle a row |
 | Plus | Start the dump |
+| Minus | Open "About" on the title screen |
 | B | Go back one screen, stop a dump |
 | Touch | Every button and every row is tappable |
 

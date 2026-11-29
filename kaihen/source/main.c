@@ -94,6 +94,23 @@ static void storage_note(u8 storages, char *out, size_t size)
         snprintf(out, size, "%s", "UNKNOWN");
 }
 
+static void show_about(void)
+{
+    ui_about();
+    present();
+    for (;;) {
+        if (!appletMainLoop())
+            return;
+        padUpdate(&pad);
+        u64 buttons = padGetButtonsDown(&pad);
+        UiAction touch = poll_touch();
+        if ((buttons & (HidNpadButton_B | HidNpadButton_A | HidNpadButton_Plus)) ||
+            touch == UiBack)
+            return;
+        svcSleepThread(16000000);
+    }
+}
+
 static bool select_title(const OzTitle *titles, int count, int *selected)
 {
     char note[48];
@@ -109,6 +126,10 @@ static bool select_title(const OzTitle *titles, int count, int *selected)
             UiAction touch = poll_touch();
             if ((buttons & HidNpadButton_B) || touch == UiBack)
                 return false;
+            if ((buttons & HidNpadButton_Minus) || touch == UiAbout) {
+                show_about();
+                break;
+            }
             if ((buttons & HidNpadButton_A) || touch == UiStart)
                 return true;
             if ((buttons & (HidNpadButton_Up | HidNpadButton_Down |
