@@ -242,6 +242,7 @@ void ui_render(uint32_t *pixels, unsigned stride)
     pitch = stride;
     rect(0,0,UI_WIDTH,UI_HEIGHT,BG);
     text(48,44,2,20,"OunceCake",BERRY);
+    text(352,52,1,10,APP_VERSION,MUTED);
     text(50,96,1,60,t("a little slice of your title, layer by layer",
                        "把你的游戏，一层一层切出来"),MUTED);
     round_rect(816,50,224,42,18,MINT);

@@ -9,11 +9,12 @@ BUILD := build
 SOURCES := source
 APP_TITLE := OunceCake
 APP_AUTHOR := 香喷喷的小野野
-APP_VERSION := 0.2.4
+APP_VERSION := 0.2.5
 
 ARCH := $(SWITCH2_CPU) -mtp=soft -fPIE
 LD := $(PREFIX)gcc
-CFLAGS := -O2 -g -Wall -Wextra -ffunction-sections -fdata-sections $(ARCH) $(DEFINES) -D_GNU_SOURCE -D__SWITCH__ $(INCLUDE)
+CFLAGS := -O2 -g -Wall -Wextra -ffunction-sections -fdata-sections $(ARCH) $(DEFINES) -D_GNU_SOURCE -D__SWITCH__ -DAPP_VERSION=\"v$(APP_VERSION)\" $(INCLUDE)
+export CFLAGS
 LDFLAGS = -specs=$(LIBNX)/switch.specs -g $(ARCH) -Wl,-Map,$(notdir $*.map)
 LIBS := -larchive -lnx -lz -lm
 LIBDIRS := $(PORTLIBS) $(LIBNX)
