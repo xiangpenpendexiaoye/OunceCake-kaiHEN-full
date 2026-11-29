@@ -278,7 +278,7 @@ void ui_render(uint32_t *pixels, unsigned stride)
         button(&back,PAPER);
         button(&help_open,PAPER);
         button(&about_open,PAPER);
-        text(96,644,1,42,t("Touch a button, or use Up / Down / A / B.",
+        text(48,692,1,60,t("Touch a button, or use Up / Down / A / B.",
                              "点按钮，或用 上/下/A/B 键。"),MUTED);
     } else if (view.screen == Scope) {
         round_rect(48,152,1184,300,24,PAPER);
@@ -300,7 +300,7 @@ void ui_render(uint32_t *pixels, unsigned stride)
                             "A 切换勾选，Plus 开始，也可直接点。"),MUTED);
         button(&begin,PINK);
         button(&back,PAPER);
-        text(320,644,1,50,t("Each part is packed into 2 GiB TAR files.",
+        text(48,692,1,60,t("Each part is packed into 2 GiB TAR files.",
                              "每个分卷最大 2 GiB，以 TAR 打包。"),MUTED);
     } else if (view.screen == Copying) {
         round_rect(48,152,1184,70,24,PAPER);
@@ -362,7 +362,7 @@ void ui_render(uint32_t *pixels, unsigned stride)
         for (int i = 0; i < 5; ++i) {
             int y = 228 + i * 48;
             text(80, y, 1, 18, t(label[i][0], label[i][1]), MUTED);
-            text(300, y, 1, 54, i == 0 ? t("yetoo", "香喷喷的小野野") : value[i], INK);
+            text(300, y, 1, 54, i == 0 ? "香喷喷的小野野" : value[i], INK);
         }
         round_rect(48,504,1184,84,20,MINT);
         text(72,522,1,64,t("Thanks to the authors of OunceCake and kaiHEN.",

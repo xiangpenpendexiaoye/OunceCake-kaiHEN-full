@@ -8,8 +8,8 @@ TARGET := ouncecake-card
 BUILD := build
 SOURCES := source
 APP_TITLE := OunceCake
-APP_AUTHOR := OunceCake contributors
-APP_VERSION := 0.2.3
+APP_AUTHOR := 香喷喷的小野野
+APP_VERSION := 0.2.4
 
 ARCH := $(SWITCH2_CPU) -mtp=soft -fPIE
 LD := $(PREFIX)gcc
