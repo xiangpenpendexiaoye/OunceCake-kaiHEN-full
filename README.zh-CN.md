@@ -72,29 +72,29 @@ sdmc:/switch/OunceCake/dumps/<应用 id>[-NNN]/
 
 ### 界面与操作
 
-界面语言跟随主机系统语言：系统是简体或繁体中文就显示中文，其余显示英文。中文界面如下。
+界面语言跟随主机系统语言：系统是简体或繁体中文就显示中文，其余显示英文。中文界面如下（点击图片可看原图）。
 
 **① 选择标题**
 
-![选择要导出的标题](docs/screenshots/zh-1-title.png)
+[![选择要导出的标题](docs/screenshots/zh-1-title.png)](docs/screenshots/zh-1-title.png)
 
 第一屏列出所有已安装应用，并标注它装在哪里（机身内存 / SD 卡 / 游戏卡）。点 `< 上一页` / `下一页 >` 翻页，或用方向键加 A 确认。
 
 **② 选择导出范围**
 
-![勾选要导出的层](docs/screenshots/zh-2-scope.png)
+[![勾选要导出的层](docs/screenshots/zh-2-scope.png)](docs/screenshots/zh-2-scope.png)
 
 四行可勾选项：本体、更新、DLC、DLC 更新。前三项默认勾选，DLC 更新默认关闭（多数人先把本体和更新导出来）。A 切换勾选，Plus 开始，B 返回。
 
 **③ 导出中**
 
-![导出进度](docs/screenshots/zh-3-copying.png)
+[![导出进度](docs/screenshots/zh-3-copying.png)](docs/screenshots/zh-3-copying.png)
 
 顶部是当前阶段（第几个内容、哪一层、哪个目录），中间四张卡片是已打包文件数、已打包 MiB、实时与平均速度、已用时间，下面依次是当前文件、最近打包的文件列表。进度条只表示"正在工作"，不是百分比——算总量需要额外扫描，工具不做。
 
 **④ 完成**
 
-![导出完成](docs/screenshots/zh-4-done.png)
+[![导出完成](docs/screenshots/zh-4-done.png)](docs/screenshots/zh-4-done.png)
 
 绿色横幅「全部打包完成！」即成功；粉色「导出已停止」表示中途失败或主动按了 B，已写出的分卷会保留。底部显示输出目录，按 B 返回 hbmenu。
 
