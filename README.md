@@ -107,9 +107,13 @@ complete without unpacking anything.
 Building needs [ounce-devkit](https://github.com/ouncebrew/ounce-devkit) 20261117
 and devkitPro's `switch-libarchive` and `switch-zlib` packages (the latter
 inflates the compressed name table on 21.0.0+). On-screen text is written as
-`t("English", "中文")`, and the Chinese glyphs live in a 16x16 bitmap table that
-`tools/make_cjk_font.py` harvests from those literals; rerun it after editing any
-Chinese string, and `--check` reports a stale table.
+`t("English", "中文")`. The NRO has no font engine, so Chinese lives in a 16x16
+bitmap table that `tools/make_cjk_font.py` renders from Noto Sans CJK SC: by
+default every GB2312 character plus the full kana blocks, which is 7461 glyphs
+and about 250 KiB of the binary. That covers every Chinese string the UI can
+grow into and most Japanese title names, at the cost of roughly 32 bytes per
+glyph. Passing `--charset ui` builds the old minimal table instead (only the
+characters the literals use, ~6 KiB); `--check` reports a stale table.
 Build with `DEVKITPRO=/path/to/devkitpro make -C kaihen`, then copy
 `kaihen/ouncecake-card.nro` to `sdmc:/switch/ouncecake-card.nro`.
 
@@ -126,12 +130,13 @@ shows Chinese, everything else English. The English screens below
 The first screen lists every installed application: its name, the hex title id,
 the version and the storage it lives on (internal memory, SD card or game card).
 The name comes from the console's control data (NACP) in the system language;
-when that name contains glyphs the built-in bitmap font cannot draw (kana, or
-ideographs the UI never uses), the tool falls back to the English name, so a
-Chinese console will sometimes show an English title. A title with no control
-data simply leaves the name row empty. Tap `< Prev` / `Next >`, or use the D-pad
-and A. The `About` button at the bottom right (or the Minus button) opens the
-about screen.
+when that name contains glyphs the built-in bitmap font cannot draw (traditional
+characters or Japanese-only ideographs such as 伝, which fall outside GB2312),
+the tool falls back to the English name, so a Chinese console will occasionally
+show an English title. Kana and GB2312 hanzi are both covered. A title with no
+control data simply leaves the name row empty. Tap `< Prev` / `Next >`, or use
+the D-pad and A. The `About` button at the bottom right (or the Minus button)
+opens the about screen.
 
 **2. Pick what to dump**
 

@@ -8,3 +8,6 @@ kaihen/build-*/
 kaihen/*.elf
 kaihen/*.nacp
 kaihen/*.nro
+
+__pycache__/
+*.pyc

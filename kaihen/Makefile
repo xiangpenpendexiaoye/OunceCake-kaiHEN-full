@@ -9,7 +9,7 @@ BUILD := build
 SOURCES := source
 APP_TITLE := OunceCake
 APP_AUTHOR := OunceCake contributors
-APP_VERSION := 0.2.0
+APP_VERSION := 0.2.1
 
 ARCH := $(SWITCH2_CPU) -mtp=soft -fPIE
 LD := $(PREFIX)gcc
