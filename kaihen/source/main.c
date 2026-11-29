@@ -94,9 +94,10 @@ static void storage_note(u8 storages, char *out, size_t size)
         snprintf(out, size, "%s", "UNKNOWN");
 }
 
-static void show_about(void)
+/* Both overlays share the same dismiss loop; the screen is set by the caller. */
+static void show_overlay(void (*open)(void))
 {
-    ui_about();
+    open();
     present();
     for (;;) {
         if (!appletMainLoop())
@@ -110,6 +111,9 @@ static void show_about(void)
         svcSleepThread(16000000);
     }
 }
+
+static void show_about(void) { show_overlay(ui_about); }
+static void show_help(void)  { show_overlay(ui_help); }
 
 static bool select_title(const OzTitle *titles, int count, int *selected)
 {
@@ -129,6 +133,10 @@ static bool select_title(const OzTitle *titles, int count, int *selected)
                 return false;
             if ((buttons & HidNpadButton_Minus) || touch == UiAbout) {
                 show_about();
+                break;
+            }
+            if ((buttons & HidNpadButton_Y) || touch == UiHelp) {
+                show_help();
                 break;
             }
             if ((buttons & HidNpadButton_A) || touch == UiStart)
@@ -255,6 +263,10 @@ static int add_layers(OzPlan *plan, const OzRecord *record, const char *group)
     }
 
     bool split = count > 1;
+    if (split)
+        dump_log("%s has %d contents: the first is written to '%s', the rest to "
+                 "numbered subdirectories. NSP Box reads only the first.\n",
+                 group, count, group);
     for (int i = 0; i < count; ++i) {
         if (plan->count >= OZ_MAX_LAYERS) {
             dump_log("Too many contents to dump; stopping the plan here\n");
@@ -262,11 +274,15 @@ static int add_layers(OzPlan *plan, const OzRecord *record, const char *group)
         }
         OzLayer *layer = &plan->layers[plan->count++];
         memset(layer, 0, sizeof(*layer));
-        if (split)
+        /* The first content always sits at the group root: NSP Box only
+           recognises a base/update/DLC folder that directly contains
+           exefs/ or romfs/. Extra Program/Data contents stay numbered. */
+        if (split && i > 0)
             snprintf(layer->path, sizeof(layer->path), "%s/%u", group, (unsigned)i);
         else
             snprintf(layer->path, sizeof(layer->path), "%s", group);
         snprintf(layer->name, sizeof(layer->name), "%s", layer->path);
+        layer->version = record->version;
         layer->storage = record->storage;
         layer->content_type = contents[i].content_type;
         layer->attributes = contents[i].attributes;
@@ -274,6 +290,12 @@ static int add_layers(OzPlan *plan, const OzRecord *record, const char *group)
         layer->content = contents[i];
     }
     return 0;
+}
+
+static bool path_has_group(const char *path, const char *group)
+{
+    size_t len = strlen(group);
+    return !strncmp(path, group, len) && (path[len] == '\0' || path[len] == '/');
 }
 
 static void sort_versions(OzRecord *records, int count)
@@ -300,7 +322,9 @@ static int build_plan(u64 title, const OzScope *scope, OzPlan *plan)
             for (int i = 1; i < found; ++i)
                 if (plan_records[i].version > plan_records[best].version)
                     best = i;
-            snprintf(group, sizeof(group), "base/%" PRIu32, plan_records[best].version);
+            /* NSP Box finds the base at base/{exefs,romfs}, not under a
+               version directory. The version stays in the manifest. */
+            snprintf(group, sizeof(group), "base");
             dump_log("Base %016" PRIx64 " v%u on %s\n", plan_records[best].id,
                      plan_records[best].version, oz_storage_name(plan_records[best].storage));
             add_layers(plan, &plan_records[best], group);
@@ -360,11 +384,29 @@ static int build_plan(u64 title, const OzScope *scope, OzPlan *plan)
                 if (plan_records[j].id == plan_records[i].id &&
                     plan_records[j].version > plan_records[best].version)
                     best = j;
-            snprintf(group, sizeof(group), "dlc/%016" PRIx64 "/updates/%" PRIu32,
-                     plan_records[best].id, plan_records[best].version);
-            dump_log("Add-on patch %016" PRIx64 " v%u on %s\n", plan_records[best].id,
-                     plan_records[best].version,
-                     oz_storage_name(plan_records[best].storage));
+            /* An add-on patch is another Data snapshot for the same add-on.
+               NSP Box reads dlc/<id>/<version>/, not dlc/<id>/updates/.
+               If this version already exists for the add-on (patches and
+               add-ons use independent counters), use the next free number
+               for the directory; the real version stays in the manifest. */
+            u32 version = plan_records[best].version;
+            for (;;) {
+                snprintf(group, sizeof(group), "dlc/%016" PRIx64 "/%" PRIu32,
+                         plan_records[best].id, version);
+                bool clash = false;
+                for (int k = 0; k < plan->count && !clash; ++k)
+                    clash = path_has_group(plan->layers[k].path, group);
+                if (!clash || version == UINT32_MAX)
+                    break;
+                ++version;
+            }
+            if (version != plan_records[best].version)
+                dump_log("Add-on patch %016" PRIx64 " v%u shares a version with "
+                         "another layer; writing to v%u instead\n",
+                         plan_records[best].id, plan_records[best].version, version);
+            dump_log("Add-on patch %016" PRIx64 " v%u on %s -> %s\n", plan_records[best].id,
+                     plan_records[best].version, oz_storage_name(plan_records[best].storage),
+                     group);
             add_layers(plan, &plan_records[best], group);
         }
     }
@@ -384,12 +426,36 @@ static Result mount_romfs(const OzLayer *layer, const char *content_path)
     return rc;
 }
 
+/* The loader-root handoff is intermittent on some consoles: the same content
+ * may be rejected once and accepted on the next attempt (a probe run proved
+ * exactly this for the game card). Each retry therefore asks kaiHEN for a
+ * fresh root instead of reusing the rejected session. */
+#define EXEFS_MOUNT_ATTEMPTS 5
+
 static Result mount_code(const OzLayer *layer, const char *content_path, u64 program_id)
 {
-    Result rc = oz_mount_exefs(layer->storage, program_id, content_path, layer->attributes);
-    if (R_FAILED(rc) && ((rc & 0x3fffff) == 0x7d802 || (rc & 0x3fffff) == 0x320002)) {
-        if (R_SUCCEEDED(oz_es_prepare(layer->storage, &layer->content)))
-            rc = oz_mount_exefs(layer->storage, program_id, content_path, layer->attributes);
+    Result rc = 0;
+    for (int attempt = 1; attempt <= EXEFS_MOUNT_ATTEMPTS; ++attempt) {
+        rc = oz_mount_exefs(layer->storage, program_id, content_path, layer->attributes);
+        if (R_SUCCEEDED(rc))
+            return 0;
+
+        u32 canonical = rc & 0x3fffff;
+        bool es_prepared = false;
+        /* A missing title key is the one failure ES can actually fix. */
+        if ((canonical == 0x7d802 || canonical == 0x320002) &&
+            R_SUCCEEDED(oz_es_prepare(layer->storage, &layer->content)))
+            es_prepared = true;
+
+        if (attempt < EXEFS_MOUNT_ATTEMPTS) {
+            dump_log("ExeFS attempt %d/%d failed: %08x (%s)%s; retrying with a fresh loader root\n",
+                     attempt, EXEFS_MOUNT_ATTEMPTS, (unsigned)rc, oz_result_name(rc),
+                     es_prepared ? " after ES prepare" : "");
+            /* Drop the loader session so open_loader() asks kaiHEN for a new
+             * root, which is what makes the retry meaningfully different. */
+            oz_unmount_exefs();
+            svcSleepThread(200000000ULL);
+        }
     }
     return rc;
 }
@@ -592,7 +658,8 @@ static int run_dump(void)
     manifest = fopen(manifest_path, "w");
     if (manifest) {
         fprintf(manifest, "# OunceCake layer dump\napplication %016" PRIx64 "\n"
-                           "scope base=%d updates=%d dlc=%d dlc-updates=%d\n",
+                           "scope base=%d updates=%d dlc=%d dlc-updates=%d\n"
+                           "# NSP Box layout; each layer line ends with its content version\n",
                 title->id, scope.base, scope.updates, scope.dlc, scope.data_patches);
         fflush(manifest);
     } else {
@@ -607,12 +674,12 @@ static int run_dump(void)
             ++dumped;
             dump_log("Layer done: %s\n", layer->path);
             if (manifest)
-                fprintf(manifest, "ok   %s\n", layer->name);
+                fprintf(manifest, "ok   %s v%u\n", layer->name, layer->version);
         } else {
             ++layer_skipped;
             dump_log("Layer skipped: %s\n", layer->path);
             if (manifest)
-                fprintf(manifest, "skip %s\n", layer->name);
+                fprintf(manifest, "skip %s v%u\n", layer->name, layer->version);
         }
         if (manifest)
             fflush(manifest);

@@ -26,7 +26,7 @@
 | 卡带本体 | 支持 | 支持（**唯一在真机验证过的路径**） |
 | 更新（Update） | 与本体合成后导出 | 每个已安装版本各自一套 |
 | DLC | 与本体合成后导出 | 每个追加标题各自一套 |
-| DLC 补丁 | 合成 | 作为 `dlc/<id>/updates/` 独立导出 |
+| DLC 补丁 | 合成 | 作为 `dlc/<id>/<版本>/` 独立导出 |
 | 数字版 / 机身内存 | 支持 | 实验性，依赖 ES 放行标题密钥 |
 | 输出形态 | 一棵合成树 | 分层 TAR，附 `manifest.txt` 记录每层 ok/skip |
 
@@ -43,7 +43,8 @@
 | `kaihen/source/oz_text.c` | 读系统语言，决定界面用中文还是英文 | 新增 |
 | `kaihen/source/oz_font_cjk.c` | 16×16 中文点阵字库，GB2312 全集 + 完整假名，共 7461 字（`tools/make_cjk_font.py` 生成） | 新增 |
 | `kaihen/source/main.c` | 规划分层、逐层挂载打包、失败软跳过、写 manifest | `engine/dlc.cjs` + `fs-context.cjs` 的编排逻辑 |
-| `kaihen/source/ui.c` | 标题屏（含来源 storage）、范围勾选屏、进度屏 | — |
+| `kaihen/source/ui.c` | 标题屏（含来源 storage）、范围勾选屏、进度屏、关于页、使用说明页 | — |
+| `kaihen/icon.jpg` | 256×256 应用图标，由 `elf2nro --icon` 嵌入 NRO | 新增 |
 
 ## kaiHEN 导出器（本体 / 更新 / DLC）
 
@@ -59,13 +60,29 @@
 ```
 sdmc:/switch/OunceCake/dumps/<应用 id>[-NNN]/
   manifest.txt
-  base/<版本>/{romfs,exefs}.tar.partNNNNNN
+  base/{romfs,exefs}.tar.partNNNNNN
   updates/<版本>/{romfs,exefs}.tar.partNNNNNN
   dlc/<追加内容 id>/<版本>/{romfs,exefs}.tar.partNNNNNN
-  dlc/<追加内容 id>/updates/<版本>/{romfs,exefs}.tar.partNNNNNN
+  dlc/<追加内容 id>/<版本>/{romfs,exefs}.tar.partNNNNNN  <- DLC 补丁也平铺在这里
 ```
 
-一个内容记录里若含多个 Program 或 Data 内容——多程序标题，或带多份数据档案的 DLC——会为每个内容加一层编号子目录，例如 `base/65536/0/romfs.tar.part000000`。`manifest.txt` 为每个计划中的层记录 `ok` 或 `skip`，PC 端脚本无需解包就能判断哪些已完成。
+本体不写版本目录，DLC 补丁与 DLC 本体同级——这正是 [NSP Box 4.0](https://github.com/smarkyie/NSP-Box) 的 `base/updates/dlc` 约定（它的 `discover()` 只认目录下**直接**含 `exefs/` 或 `romfs/` 的层）。补丁与 DLC 本体的版本号是两套独立计数，撞号时目录版本会顺延一位，真实版本记在 `manifest.txt`。
+
+一个内容记录里若含多个 Program 或 Data 内容——多程序标题，或带多份数据档案的 DLC——第一个内容写在层根目录，其余放在编号子目录，例如 `base/1/romfs.tar.part000000`（NSP Box 只读取第一个）。`manifest.txt` 为每个计划中的层记录 `ok` 或 `skip` 与内容版本，例如 `ok base v917504`，PC 端脚本无需解包就能判断哪些已完成。
+
+### 转成 nup 归档（NSP Box 4.0）
+
+`romfs.tar.part*` **不是** nup 格式：nup 是 NSP Box / [a55uka-nup](https://github.com/a55uka/nup) 的压缩归档，而这里的分卷只是为了绕过 FAT32 的 4 GiB 单文件限制和目录项限制。先在 PC 上把分卷拼回解开（等价于 `cat romfs.tar.part* | tar -xf -`）：
+
+```sh
+python3 tools/dump_to_nspbox.py "C:/Users/HIGHLEAVES/Desktop/temp/.../dumps/<应用 id>"
+```
+
+输出默认在 `<dump 目录>-nspbox/`，再到 NSP Box「NUP 工具 → 文件夹 → NUP」选它即可。脚本也能处理旧版 NRO 的 `base/<版本>/` 与 `dlc/<id>/updates/<版本>/` 布局（自动拍平）；默认保留全部版本，`--latest-only` 才只留最新版本。
+
+- NSP Box 从 `exefs/main.npdm` 读标题 ID，本体 ExeFS 必须完整；挂载失败的层会在 `dump.log` 和 `manifest.txt` 里记 `skip`。
+- DLC 本体和补丁会以同 ID 的两个版本进入 NUP，`NUP → NSP` 时导出两个 DLC NSP，按版本选装。
+- `.nup` 属于实验性格式，能否挂载取决于模拟器；NSP Box 建议模拟器内存设为 12 GiB。
 
 构建需要 [ounce-devkit](https://github.com/ouncebrew/ounce-devkit) 20261117，以及 devkitPro 的 `switch-libarchive` 与 `switch-zlib` 包（后者用于解开 21.0.0+ 的 NACP 名字表）。用 `DEVKITPRO=/path/to/devkitpro make -C kaihen` 构建，然后把 `kaihen/ouncecake-card.nro` 复制到 `sdmc:/switch/ouncecake-card.nro`。
 
@@ -105,6 +122,10 @@ sdmc:/switch/OunceCake/dumps/<应用 id>[-NNN]/
 
 从标题屏点 `关于` 或按 Minus 进入，列出作者、原始应用、本 fork、运行时环境与许可，并致谢上游 `OunceCake`（misshexa66）、`OunceCake-kaiHEN`（P529）和 `kaiHEN`（ouncebrew）的作者。按 B 返回。
 
+**⑥ 使用说明**
+
+从标题屏点 `说明 [Y]` 或按 Y 进入。说明导出结果是 TAR 分卷、不是 NUP，NSP Box 4.0 无法直接识别；必须先在 PC 上运行 `tools/dump_to_nspbox.py`，再把生成的 `<导出目录>-nspbox` 交给 NSP Box 的「NUP 工具 → 文件夹 → NUP」。页面上还提示本体需有 `exefs/main.npdm`、且 `manifest.txt` 里本体那行必须为 `ok`。按 B 返回。
+
 #### 按键
 
 | 按键 | 作用 |
@@ -113,6 +134,7 @@ sdmc:/switch/OunceCake/dumps/<应用 id>[-NNN]/
 | A | 确认标题、切换勾选 |
 | Plus | 开始导出 |
 | Minus | 在标题屏打开「关于」 |
+| Y | 在标题屏打开「使用说明」 |
 | B | 返回上一屏、中止导出 |
 | 触摸 | 屏幕上所有按钮和整行勾选项都可直接点 |
 
@@ -125,6 +147,8 @@ sdmc:/switch/OunceCake/dumps/<应用 id>[-NNN]/
 卡带本体内容不需要票据，一直可用。已安装内容取决于 ES 是否接受来自 homebrew 的请求：若被拒绝，该层记为跳过，其余导出继续。上级工具的「导出 rights context」变通办法刻意没有移植——它需要应用身份加账号枚举，homebrew 进程没有这些。数字版挂不上时，先运行一次游戏再重试；仍失败就用 RPC 工具处理该标题。
 
 `ExeFS` 需要 kaiHEN 20261117b 或更新版本（HEN protocol 7），因为它走 loader-root 交接而不是覆盖 `fsp-ldr` 服务。更旧的版本会在创建导出目录前停止。
+
+loader-root 交接在部分主机上是**间歇性**失败的：同一层可能第一次被拒、下一次就成功（只读探针证实过同一张卡带的本体 ExeFS 一次失败、一次成功）。因此 ExeFS 挂载失败时会自动重试，最多 5 次，每次都向 kaiHEN 重新申请 loader root（不复用被拒的会话），并按需要再请 ES 准备标题密钥。`dump.log` 会记录每次 `ExeFS attempt n/5` 的结果；只有 5 次全失败才把该层记为 `skip`。若某层持续失败，先确认 kaiHEN 版本，再用只读探针（`kaihen/probe/`）区分是签名校验问题还是标题密钥问题。
 
 ### 界面与日志
 
@@ -143,6 +167,18 @@ cat exefs.tar.part* | tar -xf - -C exefs
 请解压到 PC 的文件系统上，**不要解回 FAT32 的 SD 卡**：原始的密集目录可能放不下。不需要额外合并成一个归档。空目录、长路径、UTF-8 文件名和超过 8 GiB 的文件使用 PAX TAR。挂载接口仍限制完整源路径为 0x301 字节、文件名为 255 字节；无法表示的路径会中止该层而不是跳过。请对导出的未加密游戏文件保密。
 
 `kaihen/tests/syntax.sh` 可在 PC 上用 `kaihen/tests/mock` 里的少量替身对这些源码做类型检查（libarchive 由 `kaihen/tests/archive_test.py` 覆盖），不需要主机就能抓到拼写错误。
+
+### 只读挂载探针（不导出数据）
+
+导出失败时，若只想确认主机能不能读到某一层的 RomFS/ExeFS，不想再等一次完整导出，用 `kaihen/probe` 里的探针。它遍历所有已安装应用，对每个本体/更新/DLC 记录逐个尝试导出器使用的相同挂载（RomFS 走内容存储服务，ExeFS 走 loader-root 交接；`0x7d802`/`0x320002` 时同样先向 ES 准备密钥再重试），ExeFS 成功时再读 `code:/main.npdm` 的头部。**它只挂载和读取几十字节，不打 TAR、不复制游戏数据**，几秒到几十秒即可完成，结果写到 `sdmc:/switch/OunceCake/probe.log`，可通过 FTP 直接取回。
+
+```sh
+DEVKITPRO=/path/to/devkitpro make -C kaihen/probe
+# 复制到 sdmc:/switch/ouncecake-probe.nro 后从 hbmenu 启动
+# 按 B 退出，然后读取 sdmc:/switch/OunceCake/probe.log
+```
+
+日志按标题分组，每层每个内容记录 `RomFS: OK|FAIL <result> (<name>)`、程序 ID、`ExeFS: OK|FAIL …`，ExeFS 成功时再记录 `NPDM: META ok, program id …`。据此可直接区分三类问题：RomFS 失败是内容路径/密钥问题；ExeFS 报 `RomNcaHeaderSignature1VerificationFailed (0x1fb402)` 是主机侧签名验证/kaiHEN 环境问题，导出器与上级工具都不对它重试；ExeFS 成功但 `NPDM` 读不到则是NPDM 本身的问题。探针与导出器共用 `oz_*` 模块，不依赖图形界面、字体或 libarchive。
 
 ## 独立的 SD FTP 恢复 NRO
 

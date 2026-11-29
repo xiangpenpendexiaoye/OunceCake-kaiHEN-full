@@ -45,6 +45,7 @@ typedef struct {
 typedef struct {
     char name[80];  /* manifest label and progress text */
     char path[64];  /* output directory, relative to the dump root */
+    u32 version;    /* content metadata version, kept in the manifest */
     u8 storage;
     u8 content_type;
     u8 attributes;

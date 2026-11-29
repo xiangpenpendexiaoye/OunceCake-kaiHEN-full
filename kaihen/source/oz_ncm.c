@@ -208,7 +208,7 @@ Result oz_list_contents(u8 storage, const OzRecord *record, OzContent *out, int 
         if (R_FAILED(rc))
             return rc;
         if (listed < 0 || listed > 16)
-            return MAKERESULT(Module_Libnx, LibnxError_BadOutput);
+            return MAKERESULT(Module_Libnx, LibnxError_ShouldNotHappen);
 
         for (s32 i = 0; i < listed; ++i) {
             /* Meta, Control, Manual and DeltaFragment are not filesystems. */

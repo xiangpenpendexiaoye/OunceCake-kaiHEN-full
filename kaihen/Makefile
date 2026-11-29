@@ -37,8 +37,8 @@ clean:
 else
 .PHONY: all
 all: $(OUTPUT).nro
-$(OUTPUT).nro: $(OUTPUT).elf $(OUTPUT).nacp
-	@elf2nro $< $@ --nacp=$(OUTPUT).nacp
+$(OUTPUT).nro: $(OUTPUT).elf $(OUTPUT).nacp $(TOPDIR)/icon.jpg
+	@elf2nro $< $@ --nacp=$(OUTPUT).nacp --icon=$(TOPDIR)/icon.jpg
 $(OUTPUT).elf: $(OFILES)
 -include $(OFILES:.o=.d)
 endif

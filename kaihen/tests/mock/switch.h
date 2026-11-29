@@ -38,7 +38,7 @@ typedef enum {
     LibnxError_NotFound = 0,
     LibnxError_IoError,
     LibnxError_BadInput,
-    LibnxError_BadOutput,
+    LibnxError_ShouldNotHappen,
     LibnxError_OutOfMemory,
     LibnxError_AlreadyInitialized,
     LibnxError_NotInitialized,
@@ -209,6 +209,7 @@ enum {
     HidNpadButton_Right = 1u << 5,
     HidNpadButton_Plus = 1u << 6,
     HidNpadButton_Minus = 1u << 7,
+    HidNpadButton_Y = 1u << 9,
 };
 
 void padConfigureInput(u32 max_players, u64 style_set);

@@ -8,6 +8,10 @@ kaihen/build-*/
 kaihen/*.elf
 kaihen/*.nacp
 kaihen/*.nro
+kaihen/probe/build/
+kaihen/probe/*.elf
+kaihen/probe/*.nacp
+kaihen/probe/*.nro
 
 __pycache__/
 *.pyc

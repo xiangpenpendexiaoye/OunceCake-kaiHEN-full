@@ -92,17 +92,49 @@ so every `romfs.tar` / `exefs.tar` here is the raw partition of a single content
 ```
 sdmc:/switch/OunceCake/dumps/<application-id>[-NNN]/
   manifest.txt
-  base/<version>/{romfs,exefs}.tar.partNNNNNN
+  base/{romfs,exefs}.tar.partNNNNNN
   updates/<version>/{romfs,exefs}.tar.partNNNNNN
   dlc/<add-on-id>/<version>/{romfs,exefs}.tar.partNNNNNN
-  dlc/<add-on-id>/updates/<version>/{romfs,exefs}.tar.partNNNNNN
+  dlc/<add-on-id>/<version>/{romfs,exefs}.tar.partNNNNNN  <- add-on patch, flattened here
 ```
 
+The base has no version directory and add-on patches sit next to their add-on:
+that is the `base/updates/dlc` convention of [NSP Box 4.0](https://github.com/smarkyie/NSP-Box),
+whose `discover()` only sees layers with `exefs/` or `romfs/` **directly** inside
+them. Add-ons and their patches use independent version counters, so a colliding
+patch version is bumped by one in the directory name; the real version is kept
+in `manifest.txt`.
+
 A record that holds more than one Program or Data content — multi-program titles,
-or a DLC that ships several data archives — gets one numbered subdirectory per
-content, for example `base/65536/0/romfs.tar.part000000`. `manifest.txt` records
-`ok` or `skip` for every planned layer, so a PC-side script can tell what is
-complete without unpacking anything.
+or a DLC that ships several data archives — writes the first content at the
+layer root and the rest in numbered subdirectories, e.g.
+`base/1/romfs.tar.part000000` (NSP Box only reads the first one). `manifest.txt`
+records `ok` or `skip` plus the content version for every planned layer, e.g.
+`ok base v917504`, so a PC-side script can tell what is complete without
+unpacking anything.
+
+### Packing a nup (NSP Box 4.0)
+
+`romfs.tar.part*` is **not** a nup: a nup is a compressed archive from NSP Box /
+[a55uka-nup](https://github.com/a55uka/nup), while these slices only exist to
+get past FAT32's 4 GiB file and directory-entry limits. Join and extract them on
+a PC first (the same as `cat romfs.tar.part* | tar -xf -`):
+
+```sh
+python3 tools/dump_to_nspbox.py "C:/Users/HIGHLEAVES/Desktop/temp/.../dumps/<application-id>"
+```
+
+The result goes to `<dump directory>-nspbox/`; pick it in NSP Box under
+**NUP Tools → Folder → NUP**. The script also flattens dumps from older NROs
+that used `base/<version>/` and `dlc/<id>/updates/<version>/`. Every version is
+kept by default; pass `--latest-only` to keep only the newest one.
+
+- NSP Box reads the title ID from `exefs/main.npdm`, so the base ExeFS must be
+  complete. Failed layers are recorded as `skip` in `dump.log` and `manifest.txt`.
+- Add-on base and patch versions both enter the nup as separate packages;
+  `NUP → NSP` exports one DLC NSP per version, so install the one you need.
+- `.nup` is experimental, and whether it mounts depends on the emulator. NSP Box
+  recommends 12 GiB of emulator memory.
 
 Building needs [ounce-devkit](https://github.com/ouncebrew/ounce-devkit) 20261117
 and devkitPro's `switch-libarchive` and `switch-zlib` packages (the latter
@@ -173,6 +205,15 @@ names the author, the original app, this fork, the runtime and the licence, and
 credits the authors of OunceCake (misshexa66), OunceCake-kaiHEN (P529) and
 kaiHEN (ouncebrew). B goes back.
 
+**6. Guide**
+
+Reach it from the title screen with the `Guide [Y]` button or the Y button. It
+explains the step people miss: a dump is split TAR parts, not a NUP, and NSP Box
+4.0 cannot read it as-is. Run `tools/dump_to_nspbox.py` on a PC first, then hand
+the resulting `<dump>-nspbox` folder to NSP Box's "NUP tool > Folder > NUP". It
+also reminds you that the base needs `exefs/main.npdm` and that the base line in
+`manifest.txt` must read `ok`, not `skip`. B goes back.
+
 #### Buttons
 
 | Input | Action |
@@ -181,6 +222,7 @@ kaiHEN (ouncebrew). B goes back.
 | A | Confirm a title, toggle a row |
 | Plus | Start the dump |
 | Minus | Open "About" on the title screen |
+| Y | Open "Guide" on the title screen |
 | B | Go back one screen, stop a dump |
 | Touch | Every button and every row is tappable |
 
@@ -207,11 +249,20 @@ still fails, use the RPC tool for that title.
 loader-root handoff rather than an `fsp-ldr` service override. Older builds stop
 before creating a dump.
 
+The loader-root handoff is intermittent on some consoles: the read-only probe
+has seen the same game-card base ExeFS fail once and succeed on the next run.
+ExeFS mounts are therefore retried up to 5 times, each time asking kaiHEN for a
+fresh root instead of reusing the rejected session (and preparing the title key
+through ES again when needed). `dump.log` records every `ExeFS attempt n/5`;
+a layer is only marked `skip` after all five fail. If a layer keeps failing,
+check the kaiHEN version and use the probe (`kaihen/probe/`) to tell a signature
+failure from a missing title key.
+
 ### Screen and log
 
-The graphical touchscreen UI draws pastel panels, a cake illustration, large
-touch buttons, total files, MiB packed, recent and average throughput, elapsed time,
-and recent filenames. Buttons activate on release; dragging off cancels a tap,
+The graphical touchscreen UI draws pastel panels, a cake illustration (also the
+launcher icon in `kaihen/icon.jpg`), large touch buttons, total files, MiB
+packed, recent and average throughput, elapsed time, and recent filenames. Buttons activate on release; dragging off cancels a tap,
 and a held touch cannot carry an action across screens. Controller input remains
 available. Each layer is one stage ("03/12 dlc/... romfs"), and the counters
 accumulate over the whole run. Error notes stay on the result screen, with full
@@ -252,6 +303,33 @@ Keep the dumped, unencrypted game files private.
 `kaihen/tests/syntax.sh` type-checks these sources on a PC against the small
 stand-ins in `kaihen/tests/mock` (libarchive is covered by
 `kaihen/tests/archive_test.py`), which catches typos without a console.
+
+### Read-only mount probe (no data dumped)
+
+When a dump fails and you only want to know whether the console can mount a
+layer, use the probe in `kaihen/probe`. It walks every installed application
+and, for each base/update/DLC record, tries the exact mounts the dumper uses
+(RomFS through the content storage service, ExeFS through the loader-root
+handoff, with the same ES key-preparation retry on `0x7d802`/`0x320002`) and,
+when ExeFS mounts, reads the `code:/main.npdm` header. It mounts and reads a few
+dozen bytes only — no TAR, no game data copied — so a run takes seconds, and
+the result is written to `sdmc:/switch/OunceCake/probe.log` for FTP retrieval.
+
+```sh
+DEVKITPRO=/path/to/devkitpro make -C kaihen/probe
+# copy to sdmc:/switch/ouncecake-probe.nro, launch from hbmenu,
+# press B to exit, then read sdmc:/switch/OunceCake/probe.log
+```
+
+The log groups results by title and records `RomFS: OK|FAIL <result> (<name>)`,
+the program id, and `ExeFS: OK|FAIL …` for every content, plus `NPDM: META ok,
+program id …` when ExeFS succeeds. That separates three cases: a RomFS failure
+is a content-path/key problem; `ExeFS` reporting
+`RomNcaHeaderSignature1VerificationFailed (0x1fb402)` is a console-side
+signature/kaiHEN issue that neither the dumper nor the parent tool retries; and
+an ExeFS success with no `NPDM` line is a bad NPDM. The probe shares the
+dumper's `oz_*` modules but needs neither the graphical UI, the font, nor
+libarchive.
 
 ## Standalone SD FTP recovery
 

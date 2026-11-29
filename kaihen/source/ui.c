@@ -22,7 +22,7 @@
 #define NAME_BYTES (NAME_WIDTH * 3 + 1)
 #define LOG_BYTES 200
 
-enum Screen { Status, Selection, Scope, Copying, Finished, About };
+enum Screen { Status, Selection, Scope, Copying, Finished, About, Help };
 
 /* Buttons carry both languages; button() picks one with t(). */
 typedef struct {
@@ -38,7 +38,9 @@ static const Button back = {48,620,224,64,UiBack,"Back [B]","返回 [B]"};
 static const Button cancel = {1032,574,200,72,UiBack,"Cancel [B]","取消 [B]"};
 static const Button done = {944,620,288,64,UiBack,"Homebrew [B]","返回菜单 [B]"};
 static const Button about_open = {1016,620,216,64,UiAbout,"About","关于"};
+static const Button help_open = {780,620,220,64,UiHelp,"Guide [Y]","说明 [Y]"};
 static const Button about_close = {944,620,288,64,UiBack,"Back [B]","返回 [B]"};
+static const Button help_close = {944,620,288,64,UiBack,"Back [B]","返回 [B]"};
 
 #define ROW_X 72
 #define ROW_Y 196
@@ -274,8 +276,9 @@ void ui_render(uint32_t *pixels, unsigned stride)
                             "重试会自动换一个新目录。"),MUTED);
         button(&start,PINK);
         button(&back,PAPER);
+        button(&help_open,PAPER);
         button(&about_open,PAPER);
-        text(320,644,1,42,t("Touch a button, or use Up / Down / A / B.",
+        text(96,644,1,42,t("Touch a button, or use Up / Down / A / B.",
                              "点按钮，或用 上/下/A/B 键。"),MUTED);
     } else if (view.screen == Scope) {
         round_rect(48,152,1184,300,24,PAPER);
@@ -319,7 +322,7 @@ void ui_render(uint32_t *pixels, unsigned stride)
         metric(656,t("NOW MiB/s","当前 MiB/s"),value,detail);
         snprintf(value,sizeof(value),"%02" PRIu64 ":%02" PRIu64 ":%02" PRIu64,
                  seconds/3600,seconds/60%60,seconds%60);
-        metric(960,t("ELAPSED","已用时间"),value,t("nice and easy","慢慢来"));
+        metric(960,t("ELAPSED","已用时间"),value,t("nice and easy","慢慢急不要来"));
         round_rect(48,406,1184,18,9,PINK);
         unsigned pos = (unsigned)((view.now-view.started)/10000000ULL%2088);
         if (pos>1044) pos=2088-pos;
@@ -368,6 +371,37 @@ void ui_render(uint32_t *pixels, unsigned stride)
                             "本 fork 只增加了机内分层导出。"),MUTED);
         button(&about_close,PINK);
         text(48,686,1,60,"gitee.com/yetoo123/OunceCake-kaiHEN-full",MUTED);
+    } else if (view.screen == Help) {
+        /* Explain the one thing users trip over: a raw dump is a set of TAR
+         * slices and NSP Box cannot see it until the PC tool is run. */
+        static const char *const guide[][2] = {
+            { "1. Output is split TAR parts (.tar.partNNNNNN).",
+              "1. 产物是 TAR 分卷（.tar.partNNNNNN）。" },
+            { "    It is NOT a NUP and NSP Box cannot read it.",
+              "    它不是 NUP，NSP Box 无法直接识别。" },
+            { "2. On a PC, run the converter in tools/:",
+              "2. 在 PC 上运行 tools/ 里的转换工具：" },
+            { "    python3 tools/dump_to_nspbox.py <dump folder>",
+              "    python3 tools/dump_to_nspbox.py <导出目录>" },
+            { "3. Feed the <dump>-nspbox folder to NSP Box 4.0:",
+              "3. 把 <导出目录>-nspbox 交给 NSP Box 4.0：" },
+            { "    NUP tool > Folder > NUP. Then convert as needed.",
+              "    NUP 工具 > 文件夹 > NUP，再按需转换。" },
+            { "Base needs exefs/main.npdm. Check manifest.txt:",
+              "本体需 exefs/main.npdm。看 manifest.txt：" },
+            { "the base line must say ok, not skip.",
+              "本体那行必须是 ok，不能是 skip。" },
+        };
+        round_rect(48,152,1184,452,24,PAPER);
+        text(80,176,1,40,t("HOW TO USE","使用说明"),BERRY);
+        text(80,212,1,70,t("Dumps are not NUP files. One PC step is required.",
+                            "导出结果不是 NUP，必须在 PC 上做一步转换。"),MUTED);
+        for (unsigned i = 0; i < sizeof(guide)/sizeof(*guide); ++i)
+            text(80,256+(int)i*40,1,72,t(guide[i][0],guide[i][1]),INK);
+        round_rect(48,616,1184,40,20,MINT);
+        text(64,624,1,70,t("Full steps are in README.md / README.zh-CN.md.",
+                            "完整步骤见 README.md / README.zh-CN.md。"),MUTED);
+        button(&help_close,PINK);
     } else {
         round_rect(48,152,1184,128,24,view.screen==Finished&&!view.status?MINT:PINK);
         const char *heading=view.screen==Status?view.heading:
@@ -401,7 +435,7 @@ static bool contains(const Button *b,int x,int y)
 static UiAction hit(int x,int y)
 {
     if(view.screen==Selection) {
-        const Button *buttons[]={&previous,&next,&start,&back,&about_open};
+        const Button *buttons[]={&previous,&next,&start,&back,&help_open,&about_open};
         for(unsigned i=0;i<sizeof(buttons)/sizeof(*buttons);++i)
             if(contains(buttons[i],x,y)) return buttons[i]->action;
     } else if(view.screen==Scope) {
@@ -417,6 +451,7 @@ static UiAction hit(int x,int y)
     } else if(view.screen==Copying&&contains(&cancel,x,y)) return UiBack;
     else if(view.screen==Finished&&contains(&done,x,y)) return UiBack;
     else if(view.screen==About&&contains(&about_close,x,y)) return UiBack;
+    else if(view.screen==Help&&contains(&help_close,x,y)) return UiBack;
     return UiNone;
 }
 
@@ -516,6 +551,11 @@ int ui_scope_selected(void)
 void ui_about(void)
 {
     view.screen=About;
+}
+
+void ui_help(void)
+{
+    view.screen=Help;
 }
 
 void ui_begin(const char *stage,const char *destination,uint64_t now_ns)
