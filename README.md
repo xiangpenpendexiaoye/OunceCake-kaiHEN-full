@@ -9,10 +9,15 @@ Supports digital games, game cards, Switch 2 Editions, etc.
 
 > [!WARNING]
 > **This fork adds an experimental kaiHEN NRO (`kaihen/`). Use it cautiously and
-> at your own risk.** It has been tested on one Switch 2 with one game card. It
-> depends on kaiHEN, a homebrew enabler that its own authors describe as a work in
-> progress with full system access that can brick a console. Read the
-> [legal disclaimer](#legal-disclaimer) before using it.
+> at your own risk.** It depends on kaiHEN, a homebrew enabler that its own authors
+> describe as a work in progress with full system access that can brick a console.
+> Read the [legal disclaimer](#legal-disclaimer) before using it.
+>
+> The cartridge base path is the one that was tested on hardware (one Switch 2,
+> one game card). Updates, DLC and installed/digital titles are new in this fork:
+> the discovery, mounting and licensing steps follow the parent tool, but they
+> have not been verified on a console yet. Treat a first run as an experiment and
+> read `dump.log` afterwards.
 
 Download `ouncecake-card.nro` from this fork's
 [releases](../../releases), or build it as described below.
@@ -61,57 +66,99 @@ This is not legal advice.
 License texts for everything linked into the NRO are listed in
 [`kaihen/THIRD_PARTY_NOTICES.md`](kaihen/THIRD_PARTY_NOTICES.md).
 
-## kaiHEN game-card dumper
+## kaiHEN dumper (base, updates, DLC)
 
 The separate `kaihen/` target is an on-demand Switch 2 NRO, not a resident plugin.
-It reads **only the inserted cartridge's base** decrypted RomFS and ExeFS; unlike
-the original RPC tool, it does not extract installed updates, DLC, raw cartridge
-images, tickets or keys, and it does not start an FTP server.
+It reads **any installed application** — game card, internal memory or SD card —
+and packs every content layer of that title into its own TAR set:
+
+- **base**: the newest installed base version.
+- **updates**: every installed update version.
+- **DLC**: the newest version of each add-on title that belongs to the game.
+- **DLC updates**: the newest patch of each add-on title.
+
+Layers are never composed. The parent tool mounts an update on top of a base, and
+a DLC patch on top of its DLC, by patching FS state (`engine/program.cjs`,
+`engine/fs-context.cjs`, `engine/dlc.cjs`), so an FTP client sees one merged tree.
+A dump wants the layers apart, and composing them needs a live process to patch,
+so every `romfs.tar` / `exefs.tar` here is the raw partition of a single content.
+
+```
+sdmc:/switch/OunceCake/dumps/<application-id>[-NNN]/
+  manifest.txt
+  base/<version>/{romfs,exefs}.tar.partNNNNNN
+  updates/<version>/{romfs,exefs}.tar.partNNNNNN
+  dlc/<add-on-id>/<version>/{romfs,exefs}.tar.partNNNNNN
+  dlc/<add-on-id>/updates/<version>/{romfs,exefs}.tar.partNNNNNN
+```
+
+A record that holds more than one Program or Data content — multi-program titles,
+or a DLC that ships several data archives — gets one numbered subdirectory per
+content, for example `base/65536/0/romfs.tar.part000000`. `manifest.txt` records
+`ok` or `skip` for every planned layer, so a PC-side script can tell what is
+complete without unpacking anything.
 
 Building needs [ounce-devkit](https://github.com/ouncebrew/ounce-devkit) 20261117
 and devkitPro's `switch-libarchive` package.
 Build with `DEVKITPRO=/path/to/devkitpro make -C kaihen`, then copy
 `kaihen/ouncecake-card.nro` to `sdmc:/switch/ouncecake-card.nro`.
-Insert your game card and launch it through kaiHEN's hbmenu. Tap Prev/Next and
-Start Dump on the touchscreen, or use Up/Down and A. Cancel/Back also works with B.
-Output is streamed into uncompressed TAR archives under
-`sdmc:/switch/OunceCake/dumps/<application-id>/`:
-`romfs.tar.part000000`, `romfs.tar.part000001`, ... and
-`exefs.tar.part000000`, ... . Each part is at most 2 GiB, even on exFAT.
-If that title directory already exists, a new `-001`, `-002`, ... directory is
-created instead. Existing files and partial dumps are never modified or resumed.
-The ExeFS mount uses kaiHEN's loader-root handoff rather than requiring an
-`fsp-ldr` service override.
-This requires kaiHEN 20261117b or newer (HEN protocol 7); older builds
-cannot open cartridge ExeFS and stop before creating a dump.
+
+Launch it through kaiHEN's hbmenu. The first screen lists every installed
+application with the storage it lives on; tap Prev/Next, or use Up/Down and A.
+The second screen picks what to dump: BASE, UPDATES, DLC and DLC UPDATES start
+enabled except DLC updates. A toggles the highlighted row, Plus (or the Start
+button) begins, B goes back. A layer that cannot be read is logged and skipped,
+and the remaining layers still run, so one broken update never costs you the
+whole dump.
+
+### Title keys
+
+Nothing is decrypted by this tool. The console still has to hand out the title
+key for a content, exactly as when it launches a game, so the NRO asks ES to
+prepare it (`source/oz_es.c`, the same request the parent tool sends from
+`engine/program.cjs`) and retries the mount when FS reports
+`NcaExternalKeyNotFound` (`0x7d802`) or `PermissionDenied` (`0x320002`).
+
+Cartridge base content needs no ticket and always worked. Installed content
+depends on ES accepting the request from homebrew: if it refuses, that layer is
+logged as skipped and the rest of the dump continues. The parent tool's
+"export rights context" workaround is deliberately not ported — it needs an
+application identity plus account enumeration, which a homebrew process does not
+have. If your digital copy will not mount, run the game once, then retry; if it
+still fails, use the RPC tool for that title.
+
+`ExeFS` needs kaiHEN 20261117b or newer (HEN protocol 7) because it uses the
+loader-root handoff rather than an `fsp-ldr` service override. Older builds stop
+before creating a dump.
+
+### Screen and log
 
 The graphical touchscreen UI draws pastel panels, a cake illustration, large
 touch buttons, total files, MiB packed, recent and average throughput, elapsed time,
 and recent filenames. Buttons activate on release; dragging off cancels a tap,
 and a held touch cannot carry an action across screens. Controller input remains
-available. Error notes stay on the result screen, with full details in the SD log.
-The animated bar indicates activity, not percentage: no extra cartridge scan is
-performed to calculate a total. Packing uses a page-aligned 1 MiB read buffer and
-libarchive's fixed 1 MiB output buffer to combine small files into sequential SD
-writes, without concurrent transfers or compression. Memory does not grow with
-the dump. Counters measure file payload accepted by the archive writer; up to
-1 MiB may still be buffered until the writer flushes. Long filenames are shortened
-only on screen; TAR paths and filenames are preserved.
+available. Each layer is one stage ("03/12 dlc/... romfs"), and the counters
+accumulate over the whole run. Error notes stay on the result screen, with full
+details in the SD log. The animated bar indicates activity, not percentage: no
+extra scan is performed to calculate a total. Packing uses a page-aligned 1 MiB
+read buffer and libarchive's fixed 1 MiB output buffer, so memory does not grow
+with the dump.
 
-After confirming a game, run diagnostics are appended to
+After confirming a plan, run diagnostics are appended to
 `sdmc:/switch/OunceCake/dump.log`. Each entry is flushed and synced; failures
 include the operation, source being processed, actual output part, errno, source
-offset, and archive-stream offset. Buffered output errors may concern earlier
-data in the same archive block, not exactly the current source offset.
-Only stage changes and errors are logged, not every file. If the SD is full or
-unwritable, logging may also fail; the error remains on screen. Initialization
-errors before selecting a game are screen-only.
+offset, and archive-stream offset, plus the result name for FS/NCM/ES rejections
+(`source/oz_error.c`). Buffered output errors may concern earlier data in the
+same archive block, not exactly the current source offset. Only stage changes,
+layer results and errors are logged, not every file. If the SD is full or
+unwritable, logging may also fail; the error remains on screen.
 
-If a copy fails or is cancelled, its **partial output remains**; a retry uses a
-fresh numbered directory and requires enough free space for another whole dump.
-TAR avoids FAT32's per-directory entry limit as well as its 4 GiB file limit.
-Every part is a consecutive slice of one archive, not independently extractable.
-After copying **all** parts to a PC, run this inside the dump directory:
+If a layer fails or the dump is cancelled, its **partial output remains**; a
+retry uses a fresh numbered directory and requires enough free space for another
+whole dump. TAR avoids FAT32's per-directory entry limit as well as its 4 GiB
+file limit. Every part is a consecutive slice of one archive, not independently
+extractable. After copying all parts of one layer to a PC, run this inside that
+layer's directory:
 
 ```sh
 mkdir -p romfs exefs
@@ -122,9 +169,13 @@ cat exefs.tar.part* | tar -xf - -C exefs
 Extract onto the PC's filesystem, **not back onto the FAT32 SD card**: the
 original dense directories may not fit there. No extra joined archive is needed.
 Empty directories, long paths, UTF-8 names, and files over 8 GiB use PAX TAR.
-The cartridge interface still limits full source paths to 0x301 bytes and names
-to 255 bytes; unrepresentable paths stop the dump rather than being skipped.
+The mounted interface still limits full source paths to 0x301 bytes and names
+to 255 bytes; unrepresentable paths stop that layer rather than being skipped.
 Keep the dumped, unencrypted game files private.
+
+`kaihen/tests/syntax.sh` type-checks these sources on a PC against the small
+stand-ins in `kaihen/tests/mock` (libarchive is covered by
+`kaihen/tests/archive_test.py`), which catches typos without a console.
 
 ## Standalone SD FTP recovery
 

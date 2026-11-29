@@ -1,7 +1,7 @@
-#include "card.h"
 #include "copy.h"
-#include "ui.h"
 #include "log.h"
+#include "oz.h"
+#include "ui.h"
 
 #include <errno.h>
 #include <inttypes.h>
@@ -10,11 +10,30 @@
 #include <string.h>
 #include <sys/stat.h>
 
+/*
+ * On-console dumper. The parent tool (engine/) discovers a title's base,
+ * update, add-on and add-on-patch content and mounts each one through the
+ * filesystem service; this build does the same, but keeps every layer in its
+ * own directory instead of composing one layered filesystem.
+ */
+
 #define OUTPUT_ROOT "sdmc:/switch/OunceCake/dumps"
 #define LOG_PATH "sdmc:/switch/OunceCake/dump.log"
+#define SCOPE_ROWS 4
+#define PLAN_RECORDS 192
 
 static PadState pad;
 static Framebuffer framebuffer;
+static FILE *manifest;
+static char stage_text[112];
+static unsigned layer_position, layer_total, layer_skipped;
+static bool cancelled;
+static OzRecord plan_records[PLAN_RECORDS];
+
+typedef struct {
+    OzLayer layers[OZ_MAX_LAYERS];
+    int count;
+} OzPlan;
 
 static void present(void)
 {
@@ -39,14 +58,33 @@ static bool report_progress(uint64_t bytes, unsigned files, const char *filename
         present();
     padUpdate(&pad);
     UiAction touch = poll_touch();
-    return appletMainLoop() && !(padGetButtonsDown(&pad) & HidNpadButton_B) &&
-           touch != UiBack;
+    bool keep_going = appletMainLoop() && !(padGetButtonsDown(&pad) & HidNpadButton_B) &&
+                      touch != UiBack;
+    if (!keep_going)
+        cancelled = true;
+    return keep_going;
 }
 
-static bool select_game(const NcmContentMetaKey *keys, int count, int *selected)
+static void storage_note(u8 storages, char *out, size_t size)
 {
+    out[0] = 0;
+    for (int slot = 0; slot < oz_storage_count(); ++slot) {
+        if (!(storages & (1u << slot)))
+            continue;
+        if (out[0])
+            strncat(out, " + ", size - strlen(out) - 1);
+        strncat(out, oz_storage_name(oz_storage_id(slot)), size - strlen(out) - 1);
+    }
+    if (!out[0])
+        snprintf(out, size, "%s", "UNKNOWN");
+}
+
+static bool select_title(const OzTitle *titles, int count, int *selected)
+{
+    char note[48];
     while (appletMainLoop()) {
-        ui_card(keys[*selected].id, keys[*selected].version, *selected, count);
+        storage_note(titles[*selected].storages, note, sizeof(note));
+        ui_title(titles[*selected].id, titles[*selected].version, note, *selected, count);
         present();
         for (;;) {
             if (!appletMainLoop())
@@ -58,9 +96,11 @@ static bool select_game(const NcmContentMetaKey *keys, int count, int *selected)
                 return false;
             if ((buttons & HidNpadButton_A) || touch == UiStart)
                 return true;
-            if ((buttons & (HidNpadButton_Up | HidNpadButton_Down)) ||
+            if ((buttons & (HidNpadButton_Up | HidNpadButton_Down |
+                            HidNpadButton_Left | HidNpadButton_Right)) ||
                 touch == UiPrevious || touch == UiNext) {
-                bool previous = (buttons & HidNpadButton_Up) || touch == UiPrevious;
+                bool previous = (buttons & (HidNpadButton_Up | HidNpadButton_Left)) ||
+                                touch == UiPrevious;
                 *selected = (*selected + (previous ? count - 1 : 1)) % count;
                 break;
             }
@@ -70,179 +110,486 @@ static bool select_game(const NcmContentMetaKey *keys, int count, int *selected)
     return false;
 }
 
-static int make_directory(const char *path)
+static bool select_scope(const OzTitle *title, OzScope *scope)
 {
-    if (mkdir(path, 0777) == 0)
-        return 0;
-    if (errno == EEXIST) {
-        struct stat st;
-        if (stat(path, &st) == 0 && S_ISDIR(st.st_mode))
-            return 0;
+    bool enabled[SCOPE_ROWS] = { true, true, true, true };
+    char note[48];
+    snprintf(note, sizeof(note), "%016" PRIx64 " - A toggles a row", title->id);
+
+    while (appletMainLoop()) {
+        ui_scope(note, enabled, SCOPE_ROWS);
+        present();
+        for (;;) {
+            if (!appletMainLoop())
+                return false;
+            padUpdate(&pad);
+            u64 buttons = padGetButtonsDown(&pad);
+            UiAction touch = poll_touch();
+            if ((buttons & HidNpadButton_B) || touch == UiBack)
+                return false;
+            if ((buttons & HidNpadButton_Plus) || touch == UiStart) {
+                scope->base = enabled[0];
+                scope->updates = enabled[1];
+                scope->dlc = enabled[2];
+                scope->data_patches = enabled[3];
+                return true;
+            }
+            if ((buttons & HidNpadButton_A) || touch == UiToggle) {
+                int row = ui_scope_selected();
+                if (row >= 0 && row < SCOPE_ROWS)
+                    enabled[row] = !enabled[row];
+                break;
+            }
+            if ((buttons & (HidNpadButton_Up | HidNpadButton_Down)) ||
+                touch == UiPrevious || touch == UiNext) {
+                int row = ui_scope_selected();
+                bool previous = (buttons & HidNpadButton_Up) || touch == UiPrevious;
+                ui_scope_select((row + (previous ? SCOPE_ROWS - 1 : 1)) % SCOPE_ROWS);
+                break;
+            }
+            svcSleepThread(16000000);
+        }
     }
-    dump_log("Could not create directory '%s': %s (errno=%d)\n",
-             path, strerror(errno), errno);
-    return -1;
+    return false;
+}
+
+static int ensure_directory(const char *path)
+{
+    if (!path || strlen(path) >= FS_MAX_PATH) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    char buffer[FS_MAX_PATH];
+    strcpy(buffer, path);
+    for (char *at = buffer + 1; *at; ++at) {
+        if (*at != '/')
+            continue;
+        *at = 0;
+        if (mkdir(buffer, 0777) != 0 && errno != EEXIST) {
+            dump_log("Could not create directory '%s': %s\n", buffer, strerror(errno));
+            return -1;
+        }
+        *at = '/';
+    }
+    if (mkdir(buffer, 0777) != 0 && errno != EEXIST) {
+        dump_log("Could not create directory '%s': %s\n", buffer, strerror(errno));
+        return -1;
+    }
+    return 0;
+}
+
+static int collect(u64 title, u8 meta_type, OzRecord *out, int max)
+{
+    int found = 0;
+    for (int slot = 0; slot < oz_storage_count(); ++slot) {
+        u8 storage = oz_storage_id(slot);
+        OzRecord *records = NULL;
+        int count = 0;
+        Result rc = oz_list_records(storage, meta_type, &records, &count);
+        if (R_FAILED(rc)) {
+            Result canonical = rc & 0x3fffff;
+            /* An empty card slot or an inactive database is normal. */
+            if (canonical != 0x20a05 && canonical != 0x21005 && canonical != 0xe05)
+                oz_log_result("List content metadata", rc);
+            free(records);
+            continue;
+        }
+        for (int i = 0; i < count && found < max; ++i)
+            if (oz_record_matches(title, &records[i]))
+                out[found++] = records[i];
+        free(records);
+    }
+    return found;
+}
+
+static int add_layers(OzPlan *plan, const OzRecord *record, const char *group)
+{
+    OzContent contents[OZ_MAX_CONTENTS];
+    int count = 0;
+    Result rc = oz_list_contents(record->storage, record, contents, OZ_MAX_CONTENTS, &count);
+    if (R_FAILED(rc)) {
+        oz_log_result("List content info", rc);
+        return -1;
+    }
+    if (count <= 0) {
+        dump_log("Nothing to dump in %s: no Program or Data content\n", group);
+        return -1;
+    }
+
+    bool split = count > 1;
+    for (int i = 0; i < count; ++i) {
+        if (plan->count >= OZ_MAX_LAYERS) {
+            dump_log("Too many contents to dump; stopping the plan here\n");
+            return -1;
+        }
+        OzLayer *layer = &plan->layers[plan->count++];
+        memset(layer, 0, sizeof(*layer));
+        if (split)
+            snprintf(layer->path, sizeof(layer->path), "%s/%u", group, (unsigned)i);
+        else
+            snprintf(layer->path, sizeof(layer->path), "%s", group);
+        snprintf(layer->name, sizeof(layer->name), "%s", layer->path);
+        layer->storage = record->storage;
+        layer->content_type = contents[i].content_type;
+        layer->attributes = contents[i].attributes;
+        layer->program = contents[i].content_type == NcmContentType_Program;
+        layer->content = contents[i];
+    }
+    return 0;
+}
+
+static void sort_versions(OzRecord *records, int count)
+{
+    for (int i = 1; i < count; ++i)
+        for (int j = i; j > 0 && records[j - 1].version < records[j].version; --j) {
+            OzRecord swap = records[j - 1];
+            records[j - 1] = records[j];
+            records[j] = swap;
+        }
+}
+
+static int build_plan(u64 title, const OzScope *scope, OzPlan *plan)
+{
+    plan->count = 0;
+    char group[48];
+
+    if (scope->base) {
+        int found = collect(title, NcmContentMetaType_Application, plan_records, PLAN_RECORDS);
+        if (!found)
+            dump_log("No installed base content for %016" PRIx64 " (skipping)\n", title);
+        else {
+            int best = 0;
+            for (int i = 1; i < found; ++i)
+                if (plan_records[i].version > plan_records[best].version)
+                    best = i;
+            snprintf(group, sizeof(group), "base/%" PRIu32, plan_records[best].version);
+            dump_log("Base %016" PRIx64 " v%u on %s\n", plan_records[best].id,
+                     plan_records[best].version, oz_storage_name(plan_records[best].storage));
+            add_layers(plan, &plan_records[best], group);
+        }
+    }
+
+    if (scope->updates) {
+        int found = collect(title, NcmContentMetaType_Patch, plan_records, PLAN_RECORDS);
+        sort_versions(plan_records, found);
+        u32 last = 0;
+        bool first = true;
+        for (int i = 0; i < found; ++i) {
+            /* The same version can be installed twice on different storages. */
+            if (!first && plan_records[i].version == last)
+                continue;
+            first = false;
+            last = plan_records[i].version;
+            snprintf(group, sizeof(group), "updates/%" PRIu32, plan_records[i].version);
+            dump_log("Update v%u on %s\n", plan_records[i].version,
+                     oz_storage_name(plan_records[i].storage));
+            add_layers(plan, &plan_records[i], group);
+        }
+    }
+
+    if (scope->dlc) {
+        int found = collect(title, NcmContentMetaType_AddOnContent, plan_records, PLAN_RECORDS);
+        for (int i = 0; i < found; ++i) {
+            bool handled = false;
+            for (int j = 0; j < i && !handled; ++j)
+                handled = plan_records[j].id == plan_records[i].id;
+            if (handled)
+                continue;
+            int best = i;
+            for (int j = i + 1; j < found; ++j)
+                if (plan_records[j].id == plan_records[i].id &&
+                    plan_records[j].version > plan_records[best].version)
+                    best = j;
+            snprintf(group, sizeof(group), "dlc/%016" PRIx64 "/%" PRIu32,
+                     plan_records[best].id, plan_records[best].version);
+            dump_log("Add-on content %016" PRIx64 " v%u on %s\n", plan_records[best].id,
+                     plan_records[best].version,
+                     oz_storage_name(plan_records[best].storage));
+            add_layers(plan, &plan_records[best], group);
+        }
+    }
+
+    if (scope->data_patches) {
+        int found = collect(title, NcmContentMetaType_DataPatch, plan_records, PLAN_RECORDS);
+        for (int i = 0; i < found; ++i) {
+            bool handled = false;
+            for (int j = 0; j < i && !handled; ++j)
+                handled = plan_records[j].id == plan_records[i].id;
+            if (handled)
+                continue;
+            int best = i;
+            for (int j = i + 1; j < found; ++j)
+                if (plan_records[j].id == plan_records[i].id &&
+                    plan_records[j].version > plan_records[best].version)
+                    best = j;
+            snprintf(group, sizeof(group), "dlc/%016" PRIx64 "/updates/%" PRIu32,
+                     plan_records[best].id, plan_records[best].version);
+            dump_log("Add-on patch %016" PRIx64 " v%u on %s\n", plan_records[best].id,
+                     plan_records[best].version,
+                     oz_storage_name(plan_records[best].storage));
+            add_layers(plan, &plan_records[best], group);
+        }
+    }
+
+    return plan->count > 0 ? 0 : -1;
+}
+
+static Result mount_romfs(const OzLayer *layer, const char *content_path)
+{
+    Result rc = oz_mount_romfs(content_path, layer->attributes, layer->content_type);
+    Result canonical = rc & 0x3fffff;
+    /* The console never had to hand out this title key before; ask ES once. */
+    if (R_FAILED(rc) && (canonical == 0x7d802 || canonical == 0x320002)) {
+        if (R_SUCCEEDED(oz_es_prepare(layer->storage, &layer->content)))
+            rc = oz_mount_romfs(content_path, layer->attributes, layer->content_type);
+    }
+    return rc;
+}
+
+static Result mount_code(const OzLayer *layer, const char *content_path, u64 program_id)
+{
+    Result rc = oz_mount_exefs(layer->storage, program_id, content_path, layer->attributes);
+    if (R_FAILED(rc) && ((rc & 0x3fffff) == 0x7d802 || (rc & 0x3fffff) == 0x320002)) {
+        if (R_SUCCEEDED(oz_es_prepare(layer->storage, &layer->content)))
+            rc = oz_mount_exefs(layer->storage, program_id, content_path, layer->attributes);
+    }
+    return rc;
+}
+
+static int dump_layer(const OzLayer *layer, const char *root)
+{
+    char directory[FS_MAX_PATH];
+    if (snprintf(directory, sizeof(directory), "%s/%s", root, layer->path) >= (int)sizeof(directory)) {
+        dump_log("Output path is too long for '%s'\n", layer->path);
+        return -1;
+    }
+    if (ensure_directory(directory)) {
+        dump_log("Could not create '%s'\n", directory);
+        return -1;
+    }
+
+    char content_path[FS_MAX_PATH];
+    Result rc = oz_content_path(layer->storage, &layer->content.id,
+                                content_path, sizeof(content_path));
+    if (R_FAILED(rc)) {
+        oz_log_result("Resolve installed content path", rc);
+        return -1;
+    }
+
+    uint64_t now = armTicksToNs(armGetSystemTick());
+    snprintf(stage_text, sizeof(stage_text), "%02u/%02u %.88s romfs",
+             layer_position, layer_total, layer->name);
+    rc = mount_romfs(layer, content_path);
+    if (R_FAILED(rc)) {
+        oz_log_result("Mount RomFS", rc);
+        return -1;
+    }
+    char destination[FS_MAX_PATH];
+    snprintf(destination, sizeof(destination), "%s/romfs.tar", directory);
+    dump_log("Packing RomFS -> %s.part000000\n", destination);
+    ui_begin(stage_text, directory, now);
+    present();
+    if (archive_tree("game:/", destination, report_progress)) {
+        oz_unmount_romfs();
+        return -1;
+    }
+    oz_unmount_romfs();
+
+    if (!layer->program)
+        return 0;
+
+    u64 program_id = 0;
+    rc = oz_program_id(content_path, layer->attributes, &program_id);
+    if (R_FAILED(rc)) {
+        oz_log_result("Identify program id", rc);
+        dump_log("RomFS is packed; ExeFS was skipped for this layer.\n");
+        return -1;
+    }
+    snprintf(stage_text, sizeof(stage_text), "%02u/%02u %.88s exefs",
+             layer_position, layer_total, layer->name);
+    now = armTicksToNs(armGetSystemTick());
+    rc = mount_code(layer, content_path, program_id);
+    if (R_FAILED(rc)) {
+        oz_log_result("Mount ExeFS", rc);
+        dump_log("RomFS is packed; ExeFS was skipped for this layer.\n");
+        return -1;
+    }
+    snprintf(destination, sizeof(destination), "%s/exefs.tar", directory);
+    dump_log("Packing ExeFS -> %s.part000000\n", destination);
+    ui_begin(stage_text, directory, now);
+    present();
+    if (archive_tree("code:/", destination, report_progress)) {
+        oz_unmount_exefs();
+        return -1;
+    }
+    oz_unmount_exefs();
+    return 0;
+}
+
+static void collect_titles(OzTitle *titles, int *count)
+{
+    *count = 0;
+    for (int slot = 0; slot < oz_storage_count(); ++slot) {
+        u8 storage = oz_storage_id(slot);
+        OzRecord *records = NULL;
+        int listed = 0;
+        Result rc = oz_list_records(storage, NcmContentMetaType_Application, &records, &listed);
+        if (R_FAILED(rc)) {
+            Result canonical = rc & 0x3fffff;
+            if (canonical != 0x20a05 && canonical != 0x21005 && canonical != 0xe05)
+                oz_log_result("List installed applications", rc);
+            free(records);
+            continue;
+        }
+        for (int i = 0; i < listed; ++i) {
+            int at = -1;
+            for (int j = 0; j < *count; ++j)
+                if (titles[j].id == records[i].id) {
+                    at = j;
+                    break;
+                }
+            if (at < 0) {
+                if (*count >= OZ_MAX_TITLES)
+                    continue;
+                at = (*count)++;
+                titles[at].id = records[i].id;
+                titles[at].version = records[i].version;
+                titles[at].storages = 0;
+            }
+            if (records[i].version > titles[at].version)
+                titles[at].version = records[i].version;
+            titles[at].storages |= (u8)(1u << slot);
+        }
+        free(records);
+    }
+}
+
+static int compare_titles(const void *left, const void *right)
+{
+    const OzTitle *a = left, *b = right;
+    return a->id < b->id ? -1 : a->id > b->id;
 }
 
 static int run_dump(void)
 {
-    Result rc = ncmInitialize();
+    static OzTitle titles[OZ_MAX_TITLES];
+    static OzPlan plan;
+    int status = 1;
+    bool log_open = false;
+
+    Result rc = oz_ncm_open();
     if (R_FAILED(rc)) {
-        dump_log("Could not open content manager: %08x\n", rc);
+        dump_log("Could not open the content manager: %08x\n", rc);
         return 1;
     }
-    NcmContentMetaDatabase db = {0};
-    NcmContentStorage storage = {0};
-    NcmContentMetaKey *keys = NULL;
-    bool db_open = false, storage_open = false, romfs_open = false, exefs_open = false;
-    int status = 1;
 
-    rc = ncmOpenContentMetaDatabase(&db, NcmStorageId_GameCard);
-    if (R_FAILED(rc)) {
-        dump_log("No readable game card metadata: %08x\n", rc);
+    int count = 0;
+    collect_titles(titles, &count);
+    if (!count) {
+        dump_log("No installed applications were found on this console.\n");
         goto done;
     }
-    db_open = true;
-    NcmContentMetaKey first;
-    s32 total = 0, written = 0;
-    rc = ncmContentMetaDatabaseList(&db, &total, &written, &first, 1,
-            NcmContentMetaType_Application, 0, 0, UINT64_MAX, NcmContentInstallType_Full);
-    if (R_FAILED(rc) || total < 1 || total > 1024) {
-        dump_log("No supported applications on this card: %08x (%d entries)\n", rc, total);
-        goto done;
-    }
-    keys = calloc((size_t)total, sizeof(*keys));
-    if (!keys) {
-        dump_log("Could not allocate game list\n");
-        goto done;
-    }
-    rc = ncmContentMetaDatabaseList(&db, &total, &written, keys, total,
-            NcmContentMetaType_Application, 0, 0, UINT64_MAX, NcmContentInstallType_Full);
-    if (R_FAILED(rc) || written != total) {
-        dump_log("Card changed while listing games: %08x\n", rc);
-        goto done;
-    }
+    dump_log("Found %d installed application(s).\n", count);
+    qsort(titles, (size_t)count, sizeof(*titles), compare_titles);
+
     int selected = 0;
-    if (!select_game(keys, total, &selected)) {
+    if (!select_title(titles, count, &selected)) {
         status = 0;
         goto done;
     }
-    ui_header("opening your game card...");
-    present();
+    const OzTitle *title = &titles[selected];
+
+    OzScope scope = { true, true, true, true };
+    if (!select_scope(title, &scope)) {
+        status = 0;
+        goto done;
+    }
+    if (!scope.base && !scope.updates && !scope.dlc && !scope.data_patches) {
+        dump_log("Nothing was selected, so no dump was started.\n");
+        status = 0;
+        goto done;
+    }
+
     if (!fsdevGetDeviceFileSystem("sdmc") && R_FAILED(fsdevMountSdmc())) {
-        dump_log("Could not mount SD card; cannot create run log\n");
+        dump_log("Could not mount the SD card.\n");
         goto done;
     }
-    if (make_directory("sdmc:/switch/OunceCake") || dump_log_open(LOG_PATH))
+    if (ensure_directory("sdmc:/switch/OunceCake") || dump_log_open(LOG_PATH))
         goto done;
-    if (dump_log("\n=== OunceCake card dump: title=%016" PRIx64 " version=%u ===\n"
-                 "Read-only cartridge; SD output; uncompressed TAR; 2 GiB parts; 1 MiB I/O.\n",
-                 keys[selected].id, keys[selected].version) != 0)
-        goto done;
+    log_open = true;
 
-    rc = ncmOpenContentStorage(&storage, NcmStorageId_GameCard);
-    if (R_FAILED(rc)) {
-        dump_log("Could not read inserted card content: %08x\n", rc);
-        goto done;
-    }
-    storage_open = true;
-    NcmContentInfo program = {0};
-    int programs = 0;
-    for (s32 at = 0; ;) {
-        if (at >= 256) {
-            dump_log("Card contains too many content records\n");
-            goto done;
-        }
-        NcmContentInfo info[16];
-        s32 count = 0;
-        rc = ncmContentMetaDatabaseListContentInfo(&db, &count, info, 16, &keys[selected], at);
-        if (R_FAILED(rc) || count < 0 || count > 16) {
-            dump_log("Could not list game content: %08x\n", rc);
-            goto done;
-        }
-        for (s32 i = 0; i < count; ++i) {
-            if (info[i].content_type == NcmContentType_Program) {
-                program = info[i];
-                programs++;
-            }
-        }
-        if (count < 16)
-            break;
-        at += count;
-    }
-    // shortcut: multi-program cards need per-program selection; stop rather than dump only part of a game.
-    if (programs != 1) {
-        dump_log("Expected one program on this card, found %d\n", programs);
-        goto done;
-    }
-    char content_path[FS_MAX_PATH] = {0};
-    rc = ncmContentStorageGetPath(&storage, content_path, sizeof(content_path), &program.content_id);
-    if (R_FAILED(rc) || !memchr(content_path, 0, sizeof(content_path))) {
-        dump_log("Could not resolve cartridge program: %08x\n", rc);
-        goto done;
-    }
-    FsContentAttributes attributes = program.attr & 0xf;
-    u64 program_id = 0;
-    rc = fsGetProgramId(&program_id, content_path, attributes);
-    if (R_FAILED(rc)) {
-        dump_log("Could not identify cartridge program: %08x\n", rc);
-        goto done;
-    }
-    rc = card_mount_romfs(content_path, attributes);
-    if (R_FAILED(rc)) {
-        dump_log("Could not mount cartridge RomFS: %08x\n", rc);
-        goto done;
-    }
-    romfs_open = true;
-    rc = card_mount_exefs(program_id, content_path, attributes);
-    if (R_FAILED(rc)) {
-        dump_log("Could not mount cartridge ExeFS: %08x\n", rc);
-        goto done;
-    }
-    exefs_open = true;
+    dump_log("\n=== OunceCake layer dump: title=%016" PRIx64 " ===\n"
+             "scope: base=%d updates=%d dlc=%d dlc-updates=%d\n"
+             "Read-only mounts; SD output; uncompressed TAR; 2 GiB parts; 1 MiB I/O.\n",
+             title->id, scope.base, scope.updates, scope.dlc, scope.data_patches);
 
-    if (make_directory(OUTPUT_ROOT))
+    ui_header("planning what to dump...");
+    present();
+    if (build_plan(title->id, &scope, &plan)) {
+        dump_log("Nothing could be planned for this title. Open it once, then retry.\n");
+        goto done;
+    }
+    layer_total = (unsigned)plan.count;
+    layer_position = 0;
+    layer_skipped = 0;
+
+    if (ensure_directory(OUTPUT_ROOT))
         goto done;
     char title_dir[sizeof(OUTPUT_ROOT) + 1 + 16 + 1 + 10];
-    if (create_dump_directory(OUTPUT_ROOT, keys[selected].id, title_dir, sizeof(title_dir))) {
-        dump_log("Could not create fresh dump directory: %s (errno=%d)\n",
-                 strerror(errno), errno);
+    if (create_dump_directory(OUTPUT_ROOT, title->id, title_dir, sizeof(title_dir))) {
+        dump_log("Could not create a fresh dump directory: %s\n", strerror(errno));
         goto done;
     }
-    char destination[sizeof(title_dir) + 12];
-    snprintf(destination, sizeof(destination), "%s/romfs.tar", title_dir);
-    if (dump_log("Packing RomFS -> %s.part000000 (2 GiB TAR parts)\n", destination) != 0)
-        goto done;
-    ui_begin("01 / ROMFS - packing assets into TAR parts", title_dir,
-             armTicksToNs(armGetSystemTick()));
-    present();
-    if (archive_tree("game:/", destination, report_progress))
-        goto done;
-    snprintf(destination, sizeof(destination), "%s/exefs.tar", title_dir);
-    if (dump_log("Packing ExeFS -> %s.part000000 (2 GiB TAR parts)\n", destination) != 0)
-        goto done;
-    ui_begin("02 / EXEFS - packing program files into TAR parts", title_dir,
-             armTicksToNs(armGetSystemTick()));
-    present();
-    if (archive_tree("code:/", destination, report_progress))
-        goto done;
-    dump_log("Dump complete: %s\n", title_dir);
-    status = 0;
+
+    char manifest_path[FS_MAX_PATH];
+    snprintf(manifest_path, sizeof(manifest_path), "%s/manifest.txt", title_dir);
+    manifest = fopen(manifest_path, "w");
+    if (manifest) {
+        fprintf(manifest, "# OunceCake layer dump\napplication %016" PRIx64 "\n"
+                           "scope base=%d updates=%d dlc=%d dlc-updates=%d\n",
+                title->id, scope.base, scope.updates, scope.dlc, scope.data_patches);
+        fflush(manifest);
+    } else {
+        dump_log("Could not write %s; the log still has every step.\n", manifest_path);
+    }
+
+    unsigned dumped = 0;
+    for (int i = 0; i < plan.count; ++i) {
+        const OzLayer *layer = &plan.layers[i];
+        layer_position = (unsigned)i + 1;
+        if (dump_layer(layer, title_dir) == 0) {
+            ++dumped;
+            dump_log("Layer done: %s\n", layer->path);
+            if (manifest)
+                fprintf(manifest, "ok   %s\n", layer->name);
+        } else {
+            ++layer_skipped;
+            dump_log("Layer skipped: %s\n", layer->path);
+            if (manifest)
+                fprintf(manifest, "skip %s\n", layer->name);
+        }
+        if (manifest)
+            fflush(manifest);
+        if (cancelled) {
+            dump_log("Cancelled by the player; the remaining layers were left out.\n");
+            break;
+        }
+    }
+
+    dump_log("Finished: %u of %u layer(s) dumped, %u skipped. Output: %s\n",
+             dumped, layer_total, layer_skipped, title_dir);
+    status = layer_skipped ? 1 : 0;
 
 done:
-    if (exefs_open)
-        card_unmount_exefs();
-    if (romfs_open)
-        romfsUnmount("game");
-    if (storage_open)
-        ncmContentStorageClose(&storage);
-    if (db_open)
-        ncmContentMetaDatabaseClose(&db);
-    free(keys);
-    ncmExit();
-    if (status)
-        dump_log("Dump incomplete. Existing output is never overwritten.\n");
-    dump_log_close();
+    if (manifest) {
+        fclose(manifest);
+        manifest = NULL;
+    }
+    if (log_open) {
+        dump_log_close();
+        log_open = false;
+    }
+    oz_ncm_close();
     return status;
 }
 
@@ -273,7 +620,7 @@ int main(void)
     }
     ui_set_font(consoleGetDefault()->font.gfx);
     dump_log_set_display(ui_message);
-    ui_header("Looking for your game card...");
+    ui_header("Looking for installed applications...");
     rc = hidSetTouchScreenOutputRanges(UI_WIDTH, UI_HEIGHT);
     hidInitializeTouchScreen();
     if (R_FAILED(rc))

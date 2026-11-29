@@ -1,0 +1,261 @@
+#include "oz.h"
+#include "log.h"
+
+#include <inttypes.h>
+#include <stdlib.h>
+#include <string.h>
+
+/*
+ * Content discovery. The parent tool talks to the content manager with raw
+ * IPC and passes the application id in its filter; the wrapper this fork
+ * builds against passes a positional filter we cannot name from here, so the
+ * list call keeps the exact shape main.c used for game cards (unbounded id
+ * range) and the application filter is applied in C by title id family.
+ */
+
+static const u8 storage_ids[OZ_STORAGE_COUNT] = {
+    OZ_STORAGE_NAND_USER, OZ_STORAGE_SD_CARD, OZ_STORAGE_GAME_CARD,
+};
+
+static const char *const storage_labels[OZ_STORAGE_COUNT] = { "NAND", "SD", "CARD" };
+
+static NcmContentMetaDatabase databases[OZ_STORAGE_COUNT];
+static NcmContentStorage content_storages[OZ_STORAGE_COUNT];
+static Result database_status[OZ_STORAGE_COUNT];
+static Result content_storage_status[OZ_STORAGE_COUNT];
+static bool database_tried[OZ_STORAGE_COUNT];
+static bool content_storage_tried[OZ_STORAGE_COUNT];
+static bool initialized;
+
+int oz_storage_slot(u8 storage)
+{
+    for (int i = 0; i < OZ_STORAGE_COUNT; ++i)
+        if (storage_ids[i] == storage)
+            return i;
+    return -1;
+}
+
+const char *oz_storage_name(u8 storage)
+{
+    int slot = oz_storage_slot(storage);
+    return slot < 0 ? "?" : storage_labels[slot];
+}
+
+u8 oz_storage_id(int slot)
+{
+    return slot >= 0 && slot < OZ_STORAGE_COUNT ? storage_ids[slot] : 0;
+}
+
+u8 oz_storage_count(void)
+{
+    return OZ_STORAGE_COUNT;
+}
+
+/*
+ * A base application and its updates share one title id; add-on content and
+ * its own patches live in the same 0x1000-aligned block, which is how the
+ * parent tool's "owner application id" check narrows its list.
+ *
+ * Switch 2 Edition updates can carry a different high byte (01 -> 04), which
+ * is what isInstalledUpdate/programMatchesApplication handle from a live
+ * process; here the comparison ignores that byte and the low 12 bits, so the
+ * families still line up.
+ */
+bool oz_record_matches(u64 title, const OzRecord *record)
+{
+    const u64 body = 0x0000FFFFFFFFF000ULL;
+    if (record->meta_type == NcmContentMetaType_Application)
+        return record->id == title;
+    if (record->meta_type == NcmContentMetaType_Patch)
+        return record->id == title || (record->id & body) == (title & body);
+    return record->id != title && (record->id & body) == (title & body);
+}
+
+Result oz_ncm_open(void)
+{
+    if (initialized)
+        return 0;
+    Result rc = ncmInitialize();
+    if (R_SUCCEEDED(rc))
+        initialized = true;
+    return rc;
+}
+
+void oz_ncm_close(void)
+{
+    for (int i = 0; i < OZ_STORAGE_COUNT; ++i) {
+        if (database_tried[i] && R_SUCCEEDED(database_status[i]))
+            ncmContentMetaDatabaseClose(&databases[i]);
+        if (content_storage_tried[i] && R_SUCCEEDED(content_storage_status[i]))
+            ncmContentStorageClose(&content_storages[i]);
+        database_tried[i] = content_storage_tried[i] = false;
+    }
+    if (initialized) {
+        ncmExit();
+        initialized = false;
+    }
+}
+
+static Result database(u8 storage)
+{
+    int slot = oz_storage_slot(storage);
+    if (slot < 0)
+        return MAKERESULT(Module_Libnx, LibnxError_BadInput);
+    if (!database_tried[slot]) {
+        database_tried[slot] = true;
+        database_status[slot] = ncmOpenContentMetaDatabase(&databases[slot],
+                                                           (NcmStorageId)storage);
+    }
+    return database_status[slot];
+}
+
+static Result content_storage(u8 storage)
+{
+    int slot = oz_storage_slot(storage);
+    if (slot < 0)
+        return MAKERESULT(Module_Libnx, LibnxError_BadInput);
+    if (!content_storage_tried[slot]) {
+        content_storage_tried[slot] = true;
+        content_storage_status[slot] = ncmOpenContentStorage(&content_storages[slot],
+                                                             (NcmStorageId)storage);
+    }
+    return content_storage_status[slot];
+}
+
+Result oz_list_records(u8 storage, u8 meta_type, OzRecord **out, int *count)
+{
+    *out = NULL;
+    *count = 0;
+
+    Result rc = database(storage);
+    if (R_FAILED(rc))
+        return rc;
+
+    int slot = oz_storage_slot(storage);
+    NcmContentMetaKey probe;
+    s32 total = 0, written = 0;
+    rc = ncmContentMetaDatabaseList(&databases[slot], &total, &written, &probe, 1,
+                                    (NcmContentMetaType)meta_type, 0, 0, UINT64_MAX,
+                                    NcmContentInstallType_Full);
+    if (R_FAILED(rc))
+        return rc;
+    if (total <= 0)
+        return 0;
+
+    s32 capacity = total;
+    NcmContentMetaKey *keys = calloc((size_t)capacity, sizeof(*keys));
+    if (!keys)
+        return MAKERESULT(Module_Libnx, LibnxError_OutOfMemory);
+
+    s32 remaining = 0;
+    rc = ncmContentMetaDatabaseList(&databases[slot], &remaining, &written, keys, capacity,
+                                    (NcmContentMetaType)meta_type, 0, 0, UINT64_MAX,
+                                    NcmContentInstallType_Full);
+    if (R_FAILED(rc)) {
+        free(keys);
+        return rc;
+    }
+
+    /* The second call reports what it wrote; older wrappers only report the
+     * remaining count, so fall back to the first total when it is zero. */
+    s32 listed = written;
+    if (listed <= 0)
+        listed = remaining > 0 ? remaining : capacity;
+    if (listed > capacity) {
+        dump_log("%s content list shrank from %d to %d entries\n",
+                 oz_storage_name(storage), capacity, listed);
+        listed = capacity;
+    }
+    if (listed <= 0) {
+        free(keys);
+        return 0;
+    }
+
+    OzRecord *records = calloc((size_t)listed, sizeof(*records));
+    if (!records) {
+        free(keys);
+        return MAKERESULT(Module_Libnx, LibnxError_OutOfMemory);
+    }
+
+    for (s32 i = 0; i < listed; ++i) {
+        records[i].id = keys[i].id;
+        records[i].version = keys[i].version;
+        records[i].storage = storage;
+        records[i].meta_type = meta_type;
+        records[i].key = keys[i];
+    }
+
+    free(keys);
+    *out = records;
+    *count = listed;
+    return 0;
+}
+
+Result oz_list_contents(u8 storage, const OzRecord *record, OzContent *out, int max, int *count)
+{
+    *count = 0;
+
+    Result rc = database(storage);
+    if (R_FAILED(rc))
+        return rc;
+
+    int slot = oz_storage_slot(storage);
+    for (s32 at = 0;;) {
+        NcmContentInfo info[16];
+        s32 listed = 0;
+        rc = ncmContentMetaDatabaseListContentInfo(&databases[slot], &listed, info, 16,
+                                                   &record->key, at);
+        if (R_FAILED(rc))
+            return rc;
+        if (listed < 0 || listed > 16)
+            return MAKERESULT(Module_Libnx, LibnxError_BadOutput);
+
+        for (s32 i = 0; i < listed; ++i) {
+            /* Meta, Control, Manual and DeltaFragment are not filesystems. */
+            if (info[i].content_type != NcmContentType_Program &&
+                info[i].content_type != NcmContentType_Data)
+                continue;
+            if (*count >= max) {
+                dump_log("Content list for %016" PRIx64 " is longer than %d entries\n",
+                         record->id, max);
+                return 0;
+            }
+            out[*count].id = info[i].content_id;
+            out[*count].content_type = info[i].content_type;
+            out[*count].attributes = (u8)(info[i].attr & 0xf);
+            out[*count].index = (u8)*count;
+            (*count)++;
+        }
+
+        if (listed < 16)
+            break;
+        at += listed;
+    }
+    return 0;
+}
+
+Result oz_content_storage_service(u8 storage, Service **out)
+{
+    *out = NULL;
+    Result rc = content_storage(storage);
+    if (R_FAILED(rc))
+        return rc;
+    *out = &content_storages[oz_storage_slot(storage)].s;
+    return 0;
+}
+
+Result oz_content_path(u8 storage, const NcmContentId *id, char *path, size_t size)
+{
+    Result rc = content_storage(storage);
+    if (R_FAILED(rc))
+        return rc;
+    int slot = oz_storage_slot(storage);
+    memset(path, 0, size);
+    return ncmContentStorageGetPath(&content_storages[slot], path, size, id);
+}
+
+Result oz_program_id(const char *content_path, u8 attributes, u64 *out)
+{
+    *out = 0;
+    return fsGetProgramId(out, content_path, (FsContentAttributes)attributes);
+}

@@ -7,9 +7,9 @@ include $(DEVKITPRO)/libounce/switch2_rules
 TARGET := ouncecake-card
 BUILD := build
 SOURCES := source
-APP_TITLE := OunceCake Card
+APP_TITLE := OunceCake
 APP_AUTHOR := OunceCake contributors
-APP_VERSION := 0.1.0
+APP_VERSION := 0.2.0
 
 ARCH := $(SWITCH2_CPU) -mtp=soft -fPIE
 LD := $(PREFIX)gcc

@@ -16,14 +16,29 @@
 #define RECENT_FILES 4
 #define LOG_LINES 8
 
-enum Screen { Status, Selection, Copying, Finished };
+enum Screen { Status, Selection, Scope, Copying, Finished };
 typedef struct { int x, y, w, h; UiAction action; const char *label; } Button;
 static const Button previous = {864,252,144,64,UiPrevious,"< Prev"};
 static const Button next = {1032,252,144,64,UiNext,"Next >"};
 static const Button start = {864,504,368,88,UiStart,"Start dump [A]"};
+static const Button begin = {864,504,368,88,UiStart,"Start [Plus]"};
 static const Button back = {48,620,224,64,UiBack,"Back [B]"};
 static const Button cancel = {1032,574,200,72,UiBack,"Cancel [B]"};
 static const Button done = {944,620,288,64,UiBack,"Homebrew [B]"};
+
+#define ROW_X 72
+#define ROW_Y 196
+#define ROW_W 1136
+#define ROW_H 48
+#define ROW_GAP 58
+#define SCOPE_ROWS 4
+
+static const char *const scope_labels[SCOPE_ROWS] = {
+    "BASE       what the base title installs",
+    "UPDATES    every installed update version",
+    "DLC        add-on content, newest version of each",
+    "DLC UPDATES patches that belong to add-on content",
+};
 
 static struct {
     enum Screen screen, touch_screen;
@@ -36,9 +51,11 @@ static struct {
     uint64_t started, now, drawn, bytes, previous_bytes, sampled, sampled_bytes;
     double recent_rate;
     unsigned files, previous_files, recent_count, log_count;
-    char heading[80], destination[128], current[NAME_WIDTH + 1];
+    char heading[80], note[48], destination[128], current[NAME_WIDTH + 1];
     char recent[RECENT_FILES][NAME_WIDTH + 1];
     char messages[LOG_LINES][70];
+    bool scope[SCOPE_ROWS];
+    int scope_count, scope_selected;
 } view;
 static const uint16_t *font;
 static uint32_t *canvas;
@@ -142,21 +159,21 @@ void ui_render(uint32_t *pixels, unsigned stride)
     pitch = stride;
     rect(0,0,UI_WIDTH,UI_HEIGHT,BG);
     text(48,44,2,20,"OunceCake",BERRY);
-    text(50,96,1,60,"a little slice of your game card",MUTED);
+    text(50,96,1,60,"a little slice of your title, layer by layer",MUTED);
     round_rect(816,50,224,42,18,MINT);
-    text(848,63,1,10,"CARD -> SD",INK);
+    text(848,63,1,10,"READ -> SD",INK);
     cake();
     char value[80], detail[80];
     if (view.screen == Selection) {
         round_rect(48,152,1184,300,24,PAPER);
-        snprintf(value,sizeof(value),"GAME %d / %d",view.selected+1,view.count);
+        snprintf(value,sizeof(value),"TITLE %d / %d",view.selected+1,view.count);
         text(80,188,1,40,value,BERRY);
-        text(80,236,1,42,"INSERTED CARTRIDGE",MUTED);
+        text(80,236,1,42,view.note,MUTED);
         snprintf(value,sizeof(value),"%016" PRIx64,view.id);
         text(80,270,2,20,value,INK);
         snprintf(value,sizeof(value),"Version %" PRIu32,view.version);
         text(80,330,1,42,value,MUTED);
-        text(80,396,1,65,"2 GiB TAR parts: RomFS + ExeFS. Extract on your PC.",MUTED);
+        text(80,396,1,65,"Base, updates and add-on content, wherever they live.",MUTED);
         button(&previous,MINT);
         button(&next,MINT);
         round_rect(48,480,768,116,20,MINT);
@@ -165,6 +182,25 @@ void ui_render(uint32_t *pixels, unsigned stride)
         button(&start,PINK);
         button(&back,PAPER);
         text(320,644,1,50,"Touch a button, or use Up / Down / A / B.",MUTED);
+    } else if (view.screen == Scope) {
+        round_rect(48,152,1184,300,24,PAPER);
+        text(80,176,1,40,"WHAT TO DUMP",BERRY);
+        for(int i=0;i<view.scope_count&&i<SCOPE_ROWS;++i) {
+            int y=ROW_Y+i*ROW_GAP;
+            bool on=view.scope[i];
+            round_rect(ROW_X,y,ROW_W,ROW_H,14,i==view.scope_selected?MINT:BG);
+            round_rect(ROW_X+18,y+14,20,20,6,on?BERRY:MUTED);
+            if(on) rect(ROW_X+23,y+21,10,6,PAPER);
+            text(ROW_X+56,y+16,1,60,scope_labels[i],INK);
+            text(ROW_X+ROW_W-96,y+16,1,6,i==view.scope_selected?">":"",BERRY);
+        }
+        round_rect(48,480,768,116,20,MINT);
+        snprintf(value,sizeof(value),"%.40s",view.note);
+        text(72,500,1,44,value,INK);
+        text(72,536,1,44,"A toggles a row. Plus starts. Touch works too.",MUTED);
+        button(&begin,PINK);
+        button(&back,PAPER);
+        text(320,644,1,50,"Each part is packed into 2 GiB TAR files.",MUTED);
     } else if (view.screen == Copying) {
         round_rect(48,152,1184,70,24,PAPER);
         text(72,180,1,70,view.stage,BERRY);
@@ -202,7 +238,7 @@ void ui_render(uint32_t *pixels, unsigned stride)
         const char *heading=view.screen==Status?view.heading:
             view.status?"Copy stopped":view.active?"All packed!":"See you next slice!";
         text(80,180,2,34,heading,INK);
-        text(80,238,1,69,view.screen==Status?"Cartridge reads only. All output stays on SD.":
+        text(80,238,1,69,view.screen==Status?"Read-only mounts. All output stays on SD.":
              view.status?"Partial files stay safe. Full error details are in dump.log.":
              view.active?"Join the TAR parts and extract them on your PC.":"No dump was started.",MUTED);
         round_rect(48,308,1184,284,24,PAPER);
@@ -228,6 +264,16 @@ static UiAction hit(int x,int y)
         const Button *buttons[]={&previous,&next,&start,&back};
         for(unsigned i=0;i<sizeof(buttons)/sizeof(*buttons);++i)
             if(contains(buttons[i],x,y)) return buttons[i]->action;
+    } else if(view.screen==Scope) {
+        for(int i=0;i<view.scope_count&&i<SCOPE_ROWS;++i) {
+            const Button row={ROW_X,ROW_Y+i*ROW_GAP,ROW_W,ROW_H,UiToggle,""};
+            if(contains(&row,x,y)) {
+                view.scope_selected=i;
+                return UiToggle;
+            }
+        }
+        if(contains(&begin,x,y)) return UiStart;
+        if(contains(&back,x,y)) return UiBack;
     } else if(view.screen==Copying&&contains(&cancel,x,y)) return UiBack;
     else if(view.screen==Finished&&contains(&done,x,y)) return UiBack;
     return UiNone;
@@ -282,6 +328,41 @@ void ui_card(uint64_t id,uint32_t version,int selected,int count)
     view.version=version;
     view.selected=selected;
     view.count=count;
+    snprintf(view.note,sizeof(view.note),"%s","INSERTED CARTRIDGE");
+}
+
+void ui_title(uint64_t id,uint32_t version,const char *note,int selected,int count)
+{
+    view.screen=Selection;
+    view.id=id;
+    view.version=version;
+    view.selected=selected;
+    view.count=count;
+    snprintf(view.note,sizeof(view.note),"%s",note?note:"");
+}
+
+void ui_scope(const char *note,const bool *enabled,int count)
+{
+    view.screen=Scope;
+    snprintf(view.note,sizeof(view.note),"%s",note?note:"");
+    if(count<0) count=0;
+    if(count>SCOPE_ROWS) count=SCOPE_ROWS;
+    view.scope_count=count;
+    for(int i=0;i<SCOPE_ROWS;++i) view.scope[i]=enabled&&i<count?enabled[i]:false;
+    if(view.scope_selected>=count) view.scope_selected=0;
+}
+
+void ui_scope_select(int row)
+{
+    if(view.scope_count<=0) return;
+    if(row<0) row=0;
+    if(row>=view.scope_count) row=view.scope_count-1;
+    view.scope_selected=row;
+}
+
+int ui_scope_selected(void)
+{
+    return view.scope_selected;
 }
 
 void ui_begin(const char *stage,const char *destination,uint64_t now_ns)
