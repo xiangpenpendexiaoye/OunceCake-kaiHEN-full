@@ -1,0 +1,162 @@
+# OunceCake
+
+**简体中文** | [English](README.md)
+
+用于导出 Switch 2 游戏（本体、更新、DLC）未加密 romFS 与 exeFS 的工具。
+
+支持数字版、卡带、Switch 2 Edition 等。（NSO 类标题请先用主机运行一次游戏再尝试挂载，否则挂载会失败。）
+
+> **警告：本 fork 新增了一个实验性的 kaiHEN NRO（`kaihen/`），请谨慎使用、风险自负。**
+>
+> 它依赖 kaiHEN——一个由作者自己描述为「开发中、拥有完整系统权限、可能导致主机变砖」的 homebrew 环境。使用前请先读[法律免责声明](#法律免责声明)。
+>
+> 只有在真机上验证过**卡带本体**这一条路径（一台 Switch 2、一张卡带）。更新、DLC 与已安装/数字版标题是本 fork 新增的：发现、挂载与授权步骤都照着上级工具实现，但尚未在主机上验证。第一次运行请当作实验，跑完回看 `dump.log`。
+
+`ouncecake-card.nro` 可从本 fork 的 [releases](../../releases) 下载，或按下文自行构建。
+
+## 与上游 OunceCake 的差别
+
+上游是一套 **PC 端工具**：在电脑上跑 Node 脚本，通过 FTP/RPC 连接主机，把游戏内容挂载后合成一棵目录树再导出。本 fork 在它基础上新增了**在主机上直接运行的 NRO**（`kaihen/`），不依赖电脑，能读取**任意已安装应用**——卡带、机身内存、SD 卡上的数字版——并把该标题的每一层内容分别打包。
+
+一句话：上游**合成**（把更新叠在本体上给你看一棵树），本 fork **分层**（本体、更新、DLC、DLC 补丁各自独立成套）。
+
+| 能力 | 上游 OunceCake（PC + FTP/RPC） | 本 fork 的 kaiHEN NRO |
+|---|---|---|
+| 运行位置 | PC 端 Node 进程，需连主机 | 主机内 NRO，全程离线 |
+| 卡带本体 | 支持 | 支持（**唯一在真机验证过的路径**） |
+| 更新（Update） | 与本体合成后导出 | 每个已安装版本各自一套 |
+| DLC | 与本体合成后导出 | 每个追加标题各自一套 |
+| DLC 补丁 | 合成 | 作为 `dlc/<id>/updates/` 独立导出 |
+| 数字版 / 机身内存 | 支持 | 实验性，依赖 ES 放行标题密钥 |
+| 输出形态 | 一棵合成树 | 分层 TAR，附 `manifest.txt` 记录每层 ok/skip |
+
+为什么不做合成：把 update 叠到 base 上、把 DLC 补丁叠到 DLC 上，靠的是活进程里改 FS 内存状态（上游 `engine/program.cjs`、`engine/fs-context.cjs`、`engine/dlc.cjs`）。NRO 里没有那个被 attach 的游戏进程可打补丁，而导出工具本身也只需要每层的原始分区。所以这里每层单独挂载、单独打包，互不覆盖。
+
+### 源码模块与上游的对应关系
+
+| 本 fork 文件 | 职责 | 上游对应 |
+|---|---|---|
+| `kaihen/source/oz_ncm.c` | 跨 NAND / SD / 卡带枚举 base、update、DLC、DLC 补丁的记录与内容 | `engine/content.cjs` 的 `discover*` / `resolveContent` |
+| `kaihen/source/oz_mount.c` | 挂 RomFS（fs type 1=Program、6=Data）与 ExeFS（经 kaiHEN loader root，任意 storage） | `engine/program.cjs`、原 `card.c`/`romfs.c`/`exefs.c` |
+| `kaihen/source/oz_es.c` | 挂载失败时向 ES 申请标题密钥（content storage cmd 20 → ES cmd 503） | `engine/program.cjs` 的 `prepareInstalledLicense` |
+| `kaihen/source/main.c` | 规划分层、逐层挂载打包、失败软跳过、写 manifest | `engine/dlc.cjs` + `fs-context.cjs` 的编排逻辑 |
+| `kaihen/source/ui.c` | 标题屏（含来源 storage）、范围勾选屏、进度屏 | — |
+
+## kaiHEN 导出器（本体 / 更新 / DLC）
+
+`kaihen/` 是一个按需启动的 Switch 2 NRO，不是常驻插件。它读取**任意已安装应用**——卡带、机身内存或 SD 卡——并把该标题的每一层内容各自打成一套 TAR：
+
+- **base**：已安装的最新本体版本。
+- **updates**：每一个已安装的更新版本。
+- **DLC**：属于该游戏的每个追加标题的最新版本。
+- **DLC 更新**：每个追加标题的最新补丁。
+
+各层从不合成。上级工具会把更新挂到本体之上、把 DLC 补丁挂到 DLC 之上（靠 `engine/program.cjs`、`engine/fs-context.cjs`、`engine/dlc.cjs` 改 FS 状态），让 FTP 客户端看到一棵合并树。导出恰恰需要各层分开，而合成需要活进程来打补丁，所以这里的每个 `romfs.tar` / `exefs.tar` 都是单个内容的原始分区。
+
+```
+sdmc:/switch/OunceCake/dumps/<应用 id>[-NNN]/
+  manifest.txt
+  base/<版本>/{romfs,exefs}.tar.partNNNNNN
+  updates/<版本>/{romfs,exefs}.tar.partNNNNNN
+  dlc/<追加内容 id>/<版本>/{romfs,exefs}.tar.partNNNNNN
+  dlc/<追加内容 id>/updates/<版本>/{romfs,exefs}.tar.partNNNNNN
+```
+
+一个内容记录里若含多个 Program 或 Data 内容——多程序标题，或带多份数据档案的 DLC——会为每个内容加一层编号子目录，例如 `base/65536/0/romfs.tar.part000000`。`manifest.txt` 为每个计划中的层记录 `ok` 或 `skip`，PC 端脚本无需解包就能判断哪些已完成。
+
+构建需要 [ounce-devkit](https://github.com/ouncebrew/ounce-devkit) 20261117 与 devkitPro 的 `switch-libarchive` 包。用 `DEVKITPRO=/path/to/devkitpro make -C kaihen` 构建，然后把 `kaihen/ouncecake-card.nro` 复制到 `sdmc:/switch/ouncecake-card.nro`。
+
+通过 kaiHEN 的 hbmenu 启动。第一屏列出所有已安装应用及其所在 storage；点 Prev/Next，或用上下键加 A。第二屏选择要导出什么：BASE、UPDATES、DLC 默认开启，DLC 更新默认关闭。A 切换高亮行，Plus（或屏幕上的 Start 按钮）开始，B 返回。某层读不出来会被记录并跳过，其余层继续，所以一个坏掉的更新不会让你整次导出白跑。
+
+### 标题密钥
+
+本工具不做任何解密。主机仍需像启动游戏那样交出该内容的标题密钥，因此 NRO 会请 ES 预先准备（`source/oz_es.c`，与上级工具从 `engine/program.cjs` 发出的请求相同），并在 FS 报告 `NcaExternalKeyNotFound`（`0x7d802`）或 `PermissionDenied`（`0x320002`）时重试挂载。
+
+卡带本体内容不需要票据，一直可用。已安装内容取决于 ES 是否接受来自 homebrew 的请求：若被拒绝，该层记为跳过，其余导出继续。上级工具的「导出 rights context」变通办法刻意没有移植——它需要应用身份加账号枚举，homebrew 进程没有这些。数字版挂不上时，先运行一次游戏再重试；仍失败就用 RPC 工具处理该标题。
+
+`ExeFS` 需要 kaiHEN 20261117b 或更新版本（HEN protocol 7），因为它走 loader-root 交接而不是覆盖 `fsp-ldr` 服务。更旧的版本会在创建导出目录前停止。
+
+### 界面与日志
+
+图形化触摸界面上有柔和色块、蛋糕插画、大号触摸按钮、文件总数、已打包 MiB、近期与平均吞吐、已用时间和近期文件名。按钮在抬手时生效；按住并拖出按钮区域会取消这次点击，且按住不放的触摸不会跨屏触发动作。手柄输入同样可用。每一层是一个阶段（如 `03/12 dlc/... romfs`），计数器在整次运行中累计。错误提示留在结果屏上，完整细节写进 SD 卡日志。进度条表示「有活动」而非百分比：不会为了算总量而额外扫描。打包使用页对齐的 1 MiB 读缓冲与 libarchive 固定的 1 MiB 输出缓冲，内存占用不随导出规模增长。
+
+确认计划后，运行诊断会追加到 `sdmc:/switch/OunceCake/dump.log`。每条都 flush 并 sync；失败记录包含操作、正在处理的源、实际输出分卷、errno、源偏移与归档流偏移，以及 FS/NCM/ES 拒绝时的结果名（`source/oz_error.c`）。缓冲输出的错误可能对应同一归档块里更早的数据，不一定正好是当前源偏移。只记录阶段变化、层结果和错误，不记录每个文件。若 SD 卡已满或不可写，日志也可能写失败；错误仍会留在屏幕上。
+
+某层失败或导出被取消时，其**部分产物会保留**；重试会使用新的编号目录，并需要足够的剩余空间再放一整份导出。TAR 避开了 FAT32 的目录项数量限制和单文件 4 GiB 限制。每个分卷是同一归档的连续切片，不能单独解压。把某一层的所有分卷拷到 PC 后，在该层目录里执行：
+
+```sh
+mkdir -p romfs exefs
+cat romfs.tar.part* | tar -xf - -C romfs
+cat exefs.tar.part* | tar -xf - -C exefs
+```
+
+请解压到 PC 的文件系统上，**不要解回 FAT32 的 SD 卡**：原始的密集目录可能放不下。不需要额外合并成一个归档。空目录、长路径、UTF-8 文件名和超过 8 GiB 的文件使用 PAX TAR。挂载接口仍限制完整源路径为 0x301 字节、文件名为 255 字节；无法表示的路径会中止该层而不是跳过。请对导出的未加密游戏文件保密。
+
+`kaihen/tests/syntax.sh` 可在 PC 上用 `kaihen/tests/mock` 里的少量替身对这些源码做类型检查（libarchive 由 `kaihen/tests/archive_test.py` 覆盖），不需要主机就能抓到拼写错误。
+
+## 独立的 SD FTP 恢复 NRO
+
+用下面的命令构建无 SDL、只读的 FTP NRO：
+
+```sh
+DEVKITPRO=/path/to/devkitpro make -C kaihen TARGET=ouncecake-ftpd BUILD=build-ftpd SOURCES=../ftpd APP_TITLE="OunceCake SD FTP"
+```
+
+用 netload 加载 `kaihen/ouncecake-ftpd.nro`；FTP 服务立刻在 1337 端口启动。在可信局域网内匿名连接。`/` 就是 SD 根目录，因此导出日志是 `/switch/OunceCake/dump.log`。上传、删除、重命名和目录修改均已禁用。不暴露任何内部文件系统。B 停止 FTP 并回到 hbmenu；运行它不需要重启 kaiHEN。
+
+## 上游 OunceCake 的免责声明
+
+请千万不要分享你用这个工具导出的任何文件。它只应用于你自己的主机上属于你自己的游戏。本工具不提供系统密钥或任何解密方法。文件由系统正常加载，然后通过 FTP 取出。
+
+## 用法（上游的 RPC/FTP 工具）
+
+0. 记下 Switch 2 的局域网 IP，可在网络设置里找到。
+
+1. 克隆仓库：
+
+```
+git clone https://github.com/misshexa66/OunceCake.git
+```
+
+2. 用 kurumuz 的 [ns2jb 漏洞](https://gitlab.com/kurumuz/ns2jb) fork 与系统建立 RPC 连接：`node run.cjs --rpc`。
+
+3. 运行 `node ouncecake.cjs <ns2jb-run 路径>`。ns2jb 的输出会告诉你这个路径在哪（`Run folder: /home/hexa/projects/ns2jb2/runs/switch2-Icu7Jd`）。
+
+4. OunceCake 会提示你选择一个游戏。选好后等待。
+
+5. 当 OunceCake 显示 `FTP up! ftp://<switch 2 ip>:2121` 时，用 FTP 客户端连接 Switch 2 的局域网 IP 的 2121 端口。无需用户名密码。（请把 FTP 客户端的传输模式设为 Binary/Image/TYPE I。）
+
+## Tar 模式
+
+OunceCake 现在支持把游戏数据以 `.tar` 文件而不是原始文件夹的形式展示，下载更快。在启动参数里加 `--tar`。
+
+## 许可
+
+OunceCake 以 GPLv2 条款授权（因为它借用了 [Atmosphere](https://github.com/Atmosphere-NX/Atmosphere) 的一小部分代码）。
+
+许可证副本见 `LICENSE` 文件。
+
+## 法律免责声明
+
+以下不构成法律意见。
+
+- 本项目用于**研究、互操作，以及对自己拥有的卡带做个人备份**。请勿用于你并不拥有的游戏。
+- **绝不要分享、上传或出售导出文件。** 导出的游戏文件受版权保护。涉及盗版内容的 issue 与请求会被关闭。
+- 即使你拥有该游戏，制作备份或使用它所要求的 homebrew 环境，在你所在地区也可能违法——例如法律禁止规避技术保护措施的地方（如美国 17 U.S.C. § 1201，或欧盟 2001/29/EC 指令的各成员国实施法）。核实并遵守适用于你的法律，责任完全在你。
+- 修改主机可能导致保修失效、违反使用条款、被在线服务封禁、数据损坏甚至变砖。请备份 SD 卡。
+- 本仓库及其 release 不含任何任天堂代码、密钥、固件或游戏数据。本工具不提供密钥，也不提供解密方法；它读取的是主机自身文件系统服务对插入卡带返回的内容。
+- 与任天堂无关联，也未获其认可。Nintendo Switch 是任天堂的商标。
+- 本软件**不提供任何担保**，如 GPLv2（`LICENSE` 第 11、12 节）所述。
+
+## 资源与致谢
+
+- [OunceCake](https://github.com/misshexa66/OunceCake)（misshexa66）：原始导出器、它的卡带挂载布局，以及下文记录的 FTP/RPC 工具。
+- [kaiHEN](https://github.com/ouncebrew/kaihen) 及其 `libkaihen` 协议：homebrew 环境，以及 ExeFS 使用的 loader-root 交接。
+- [ounce-devkit](https://github.com/ouncebrew/ounce-devkit)、[libounce](https://github.com/ouncebrew/libounce) 与 [libnx](https://github.com/switchbrew/libnx)：Switch 2 工具链与库。
+- [devkitPro](https://devkitpro.org)：devkitA64、newlib 与 Switch 的 portlibs。
+- [libarchive](https://github.com/libarchive/libarchive)：TAR 写入。
+- [ftpd](https://github.com/mtheall/ftpd)，以及 [OunceShell](https://github.com/kurumuz/ounceshell) 中的移植：可选的 SD FTP 恢复 NRO。
+- [CivSwitchFS-kaiHEN](https://github.com/s8n/CivSwitchFS-kaiHEN)：测试时使用的 kaiHEN 入口（kaiHEN 20261117.1）。
+- [Atmosphère](https://github.com/Atmosphere-NX/Atmosphere)：原始 OunceCake 借用的代码，因此采用 GPLv2。
+
+链接进 NRO 的所有组件的许可证文本见 [`kaihen/THIRD_PARTY_NOTICES.md`](kaihen/THIRD_PARTY_NOTICES.md)。
