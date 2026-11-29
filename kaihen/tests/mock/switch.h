@@ -255,3 +255,18 @@ bool appletMainLoop(void);
 void svcSleepThread(s64 nanoseconds);
 u64 armGetSystemTick(void);
 u64 armTicksToNs(u64 ticks);
+
+/* set: system language, used to pick Chinese or English UI text */
+typedef enum {
+    SetLanguage_JA = 0,
+    SetLanguage_ENUS = 1,
+    SetLanguage_ZHCN = 6,
+    SetLanguage_ZHTW = 11,
+    SetLanguage_ZHHANS = 15,
+    SetLanguage_ZHHANT = 16,
+} SetLanguage;
+
+Result setInitialize(void);
+void setExit(void);
+Result setGetSystemLanguage(u64 *LanguageCode);
+Result setMakeLanguage(u64 LanguageCode, SetLanguage *Language);

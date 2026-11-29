@@ -1,6 +1,7 @@
 #include "copy.h"
 #include "log.h"
 #include "oz.h"
+#include "oz_text.h"
 #include "ui.h"
 
 #include <errno.h>
@@ -65,6 +66,20 @@ static bool report_progress(uint64_t bytes, unsigned files, const char *filename
     return keep_going;
 }
 
+static const char *storage_label(u8 storage)
+{
+    const char *name = oz_storage_name(storage);
+    if (!oz_text_chinese())
+        return name;
+    if (!strcmp(name, "NAND"))
+        return "机身内存";
+    if (!strcmp(name, "SD"))
+        return "SD 卡";
+    if (!strcmp(name, "CARD"))
+        return "游戏卡";
+    return name;
+}
+
 static void storage_note(u8 storages, char *out, size_t size)
 {
     out[0] = 0;
@@ -73,7 +88,7 @@ static void storage_note(u8 storages, char *out, size_t size)
             continue;
         if (out[0])
             strncat(out, " + ", size - strlen(out) - 1);
-        strncat(out, oz_storage_name(oz_storage_id(slot)), size - strlen(out) - 1);
+        strncat(out, storage_label(oz_storage_id(slot)), size - strlen(out) - 1);
     }
     if (!out[0])
         snprintf(out, size, "%s", "UNKNOWN");
@@ -114,7 +129,8 @@ static bool select_scope(const OzTitle *title, OzScope *scope)
 {
     bool enabled[SCOPE_ROWS] = { true, true, true, true };
     char note[48];
-    snprintf(note, sizeof(note), "%016" PRIx64 " - A toggles a row", title->id);
+    snprintf(note, sizeof(note), "%016" PRIx64 "%s", title->id,
+             t(" - A toggles a row", ""));
 
     while (appletMainLoop()) {
         ui_scope(note, enabled, SCOPE_ROWS);
@@ -523,7 +539,7 @@ static int run_dump(void)
              "Read-only mounts; SD output; uncompressed TAR; 2 GiB parts; 1 MiB I/O.\n",
              title->id, scope.base, scope.updates, scope.dlc, scope.data_patches);
 
-    ui_header("planning what to dump...");
+    ui_header(t("planning what to dump...", "正在规划导出内容..."));
     present();
     if (build_plan(title->id, &scope, &plan)) {
         dump_log("Nothing could be planned for this title. Open it once, then retry.\n");
@@ -619,8 +635,9 @@ int main(void)
         return 1;
     }
     ui_set_font(consoleGetDefault()->font.gfx);
+    oz_text_init();
     dump_log_set_display(ui_message);
-    ui_header("Looking for installed applications...");
+    ui_header(t("Looking for installed applications...", "正在查找已安装的应用..."));
     rc = hidSetTouchScreenOutputRanges(UI_WIDTH, UI_HEIGHT);
     hidInitializeTouchScreen();
     if (R_FAILED(rc))

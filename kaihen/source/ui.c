@@ -4,6 +4,9 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "oz_font_cjk.h"
+#include "oz_text.h"
+
 #define RGB(r,g,b) ((uint32_t)(r) | (uint32_t)(g) << 8 | (uint32_t)(b) << 16 | 0xff000000u)
 #define BG RGB(252,244,248)
 #define PAPER RGB(255,252,254)
@@ -15,16 +18,25 @@
 #define NAME_WIDTH 63
 #define RECENT_FILES 4
 #define LOG_LINES 8
+/* Buffers are byte-sized for UTF-8: one cell is up to three bytes. */
+#define NAME_BYTES (NAME_WIDTH * 3 + 1)
+#define LOG_BYTES 200
 
 enum Screen { Status, Selection, Scope, Copying, Finished };
-typedef struct { int x, y, w, h; UiAction action; const char *label; } Button;
-static const Button previous = {864,252,144,64,UiPrevious,"< Prev"};
-static const Button next = {1032,252,144,64,UiNext,"Next >"};
-static const Button start = {864,504,368,88,UiStart,"Start dump [A]"};
-static const Button begin = {864,504,368,88,UiStart,"Start [Plus]"};
-static const Button back = {48,620,224,64,UiBack,"Back [B]"};
-static const Button cancel = {1032,574,200,72,UiBack,"Cancel [B]"};
-static const Button done = {944,620,288,64,UiBack,"Homebrew [B]"};
+
+/* Buttons carry both languages; button() picks one with t(). */
+typedef struct {
+    int x, y, w, h;
+    UiAction action;
+    const char *en, *zh;
+} Button;
+static const Button previous = {864,252,144,64,UiPrevious,"< Prev","< 上一页"};
+static const Button next = {1032,252,144,64,UiNext,"Next >","下一页 >"};
+static const Button start = {864,504,368,88,UiStart,"Start dump [A]","开始导出 [A]"};
+static const Button begin = {864,504,368,88,UiStart,"Start [Plus]","开始 [Plus]"};
+static const Button back = {48,620,224,64,UiBack,"Back [B]","返回 [B]"};
+static const Button cancel = {1032,574,200,72,UiBack,"Cancel [B]","取消 [B]"};
+static const Button done = {944,620,288,64,UiBack,"Homebrew [B]","返回菜单 [B]"};
 
 #define ROW_X 72
 #define ROW_Y 196
@@ -33,11 +45,19 @@ static const Button done = {944,620,288,64,UiBack,"Homebrew [B]"};
 #define ROW_GAP 58
 #define SCOPE_ROWS 4
 
-static const char *const scope_labels[SCOPE_ROWS] = {
-    "BASE       what the base title installs",
-    "UPDATES    every installed update version",
-    "DLC        add-on content, newest version of each",
-    "DLC UPDATES patches that belong to add-on content",
+/* The label and its description are drawn as two columns, so a translated
+   label never shifts the description out of alignment. */
+static const char *const scope_name[SCOPE_ROWS][2] = {
+    { "BASE", "本体" },
+    { "UPDATES", "更新" },
+    { "DLC", "DLC" },
+    { "DLC UPDATES", "DLC 更新" },
+};
+static const char *const scope_desc[SCOPE_ROWS][2] = {
+    { "what the base title installs", "本体所安装的内容" },
+    { "every installed update version", "每个已安装的更新版本" },
+    { "add-on content, newest version of each", "追加内容，取各标题最新版" },
+    { "patches that belong to add-on content", "属于追加内容的补丁" },
 };
 
 static struct {
@@ -51,9 +71,9 @@ static struct {
     uint64_t started, now, drawn, bytes, previous_bytes, sampled, sampled_bytes;
     double recent_rate;
     unsigned files, previous_files, recent_count, log_count;
-    char heading[80], note[48], destination[128], current[NAME_WIDTH + 1];
-    char recent[RECENT_FILES][NAME_WIDTH + 1];
-    char messages[LOG_LINES][70];
+    char heading[80], note[48], destination[128], current[NAME_BYTES];
+    char recent[RECENT_FILES][NAME_BYTES];
+    char messages[LOG_LINES][LOG_BYTES];
     bool scope[SCOPE_ROWS];
     int scope_count, scope_selected;
 } view;
@@ -83,26 +103,69 @@ static void round_rect(int x, int y, int w, int h, int radius, uint32_t color)
     }
 }
 
-static void text(int x, int y, int scale, int max_chars, const char *string, uint32_t color)
+/* Minimal UTF-8 decoder: the UI only needs the code point and the length. */
+static int decode(const char *s, uint32_t *cp)
 {
-    for (int n = 0; string[n] && n < max_chars; ++n) {
-        unsigned char c = (unsigned char)string[n];
-        if (c < 32 || c > 126)
-            c = '?';
-        for (int row = 0; row < 16; ++row)
-            for (int col = 0; col < 16; ++col)
-                if (font[c * 16 + row] & (0x8000u >> col))
-                    rect(x + (n * 16 + col) * scale, y + row * scale,
-                         scale, scale, color);
+    const unsigned char *b = (const unsigned char *)s;
+    if (b[0] < 0x80) {
+        *cp = b[0];
+        return 1;
+    }
+    if ((b[0] & 0xe0) == 0xc0 && (b[1] & 0xc0) == 0x80) {
+        *cp = (uint32_t)(b[0] & 0x1f) << 6 | (b[1] & 0x3f);
+        return 2;
+    }
+    if ((b[0] & 0xf0) == 0xe0 && (b[1] & 0xc0) == 0x80 && (b[2] & 0xc0) == 0x80) {
+        *cp = (uint32_t)(b[0] & 0x0f) << 12 | (uint32_t)(b[1] & 0x3f) << 6 | (b[2] & 0x3f);
+        return 3;
+    }
+    *cp = '?';
+    return 1;
+}
+
+/* Number of glyph cells a string occupies; one cell is 16x16 pixels. */
+static int glyphs(const char *string)
+{
+    int count = 0;
+    while (*string) {
+        uint32_t cp;
+        string += decode(string, &cp);
+        ++count;
+    }
+    return count;
+}
+
+static void glyph(int x, int y, int scale, uint32_t cp, uint32_t color)
+{
+    const uint16_t *rows;
+    if (cp >= 32 && cp <= 126)
+        rows = font + cp * 16;
+    else if ((rows = oz_cjk_rows(cp)) == NULL)
+        rows = font + '?' * 16;
+
+    for (int row = 0; row < 16; ++row)
+        for (int col = 0; col < 16; ++col)
+            if (rows[row] & (0x8000u >> col))
+                rect(x + col * scale, y + row * scale, scale, scale, color);
+}
+
+/* max_glyphs counts cells, not bytes, so Chinese text fits the same budget. */
+static void text(int x, int y, int scale, int max_glyphs, const char *string, uint32_t color)
+{
+    for (int n = 0; *string && n < max_glyphs; ++n) {
+        uint32_t cp;
+        string += decode(string, &cp);
+        glyph(x + n * 16 * scale, y, scale, cp, color);
     }
 }
 
 static void button(const Button *b, uint32_t color)
 {
+    const char *label = t(b->en, b->zh);
     round_rect(b->x, b->y + 4, b->w, b->h, 20, PINK);
     round_rect(b->x, b->y, b->w, b->h, 20, color);
-    text(b->x + (b->w - (int)strlen(b->label) * 16) / 2,
-         b->y + (b->h - 16) / 2, 1, b->w / 16, b->label, INK);
+    text(b->x + (b->w - glyphs(label) * 16) / 2,
+         b->y + (b->h - 16) / 2, 1, b->w / 16, label, INK);
 }
 
 static void cake(void)
@@ -123,20 +186,36 @@ static void cake(void)
     rect(1130,61,3,7,MINT);
 }
 
-static void display_name(char out[NAME_WIDTH + 1], const char *name)
+/*
+ * Keeps the tail of a path so the file name and extension stay visible.
+ * Works on UTF-8: the cut always lands on a lead byte.
+ */
+static void display_name(char *out, size_t size, const char *name)
 {
     size_t length = strlen(name);
-    size_t start_at = length > NAME_WIDTH ? length - (NAME_WIDTH - 3) : 0;
+    size_t start = 0;
+    if (glyphs(name) > NAME_WIDTH) {
+        /* Leave three cells for the leading "...". */
+        int budget = NAME_WIDTH - 3;
+        start = length;
+        for (int kept = 0; kept < budget && start > 0; ++kept) {
+            size_t i = start - 1;
+            while (i > 0 && ((unsigned char)name[i] & 0xc0) == 0x80)
+                --i;
+            start = i;
+        }
+    }
+
     size_t used = 0;
-    if (start_at) {
+    if (start) {
         memcpy(out, "...", 3);
         used = 3;
     }
-    for (size_t i = start_at; i < length; ++i) {
-        unsigned char c = (unsigned char)name[i];
-        out[used++] = c >= 32 && c <= 126 ? (char)c : '?';
-    }
-    out[used] = 0;
+    size_t copy = length - start;
+    if (used + copy + 1 > size)
+        copy = size - used - 1;
+    memcpy(out + used, name + start, copy);
+    out[used + copy] = 0;
 }
 
 static void metric(int x, const char *label, const char *value, const char *detail)
@@ -159,48 +238,56 @@ void ui_render(uint32_t *pixels, unsigned stride)
     pitch = stride;
     rect(0,0,UI_WIDTH,UI_HEIGHT,BG);
     text(48,44,2,20,"OunceCake",BERRY);
-    text(50,96,1,60,"a little slice of your title, layer by layer",MUTED);
+    text(50,96,1,60,t("a little slice of your title, layer by layer",
+                       "把你的游戏，一层一层切出来"),MUTED);
     round_rect(816,50,224,42,18,MINT);
-    text(848,63,1,10,"READ -> SD",INK);
+    const char *tag = t("READ -> SD", "只读转存");
+    text(816 + (224 - glyphs(tag) * 16) / 2, 63, 1, 14, tag, INK);
     cake();
     char value[80], detail[80];
     if (view.screen == Selection) {
         round_rect(48,152,1184,300,24,PAPER);
-        snprintf(value,sizeof(value),"TITLE %d / %d",view.selected+1,view.count);
+        snprintf(value,sizeof(value),t("TITLE %d / %d","标题 %d / %d"),view.selected+1,view.count);
         text(80,188,1,40,value,BERRY);
         text(80,236,1,42,view.note,MUTED);
         snprintf(value,sizeof(value),"%016" PRIx64,view.id);
         text(80,270,2,20,value,INK);
-        snprintf(value,sizeof(value),"Version %" PRIu32,view.version);
+        snprintf(value,sizeof(value),t("Version %" PRIu32,"版本 %" PRIu32),view.version);
         text(80,330,1,42,value,MUTED);
-        text(80,396,1,65,"Base, updates and add-on content, wherever they live.",MUTED);
+        text(80,396,1,65,t("Base, updates and add-on content, wherever they live.",
+                            "本体、更新与追加内容，不论装在哪里。"),MUTED);
         button(&previous,MINT);
         button(&next,MINT);
         round_rect(48,480,768,116,20,MINT);
-        text(72,504,1,44,"Your previous dumps stay safe.",INK);
-        text(72,542,1,44,"Retries automatically use a new folder.",MUTED);
+        text(72,504,1,44,t("Your previous dumps stay safe.","之前的导出不会被覆盖。"),INK);
+        text(72,542,1,44,t("Retries automatically use a new folder.",
+                            "重试会自动换一个新目录。"),MUTED);
         button(&start,PINK);
         button(&back,PAPER);
-        text(320,644,1,50,"Touch a button, or use Up / Down / A / B.",MUTED);
+        text(320,644,1,50,t("Touch a button, or use Up / Down / A / B.",
+                             "点按钮，或用 上/下/A/B 键。"),MUTED);
     } else if (view.screen == Scope) {
         round_rect(48,152,1184,300,24,PAPER);
-        text(80,176,1,40,"WHAT TO DUMP",BERRY);
+        text(80,176,1,40,t("WHAT TO DUMP","导出范围"),BERRY);
         for(int i=0;i<view.scope_count&&i<SCOPE_ROWS;++i) {
             int y=ROW_Y+i*ROW_GAP;
             bool on=view.scope[i];
             round_rect(ROW_X,y,ROW_W,ROW_H,14,i==view.scope_selected?MINT:BG);
             round_rect(ROW_X+18,y+14,20,20,6,on?BERRY:MUTED);
             if(on) rect(ROW_X+23,y+21,10,6,PAPER);
-            text(ROW_X+56,y+16,1,60,scope_labels[i],INK);
+            text(ROW_X+56,y+16,1,22,t(scope_name[i][0],scope_name[i][1]),INK);
+            text(ROW_X+300,y+16,1,54,t(scope_desc[i][0],scope_desc[i][1]),MUTED);
             text(ROW_X+ROW_W-96,y+16,1,6,i==view.scope_selected?">":"",BERRY);
         }
         round_rect(48,480,768,116,20,MINT);
         snprintf(value,sizeof(value),"%.40s",view.note);
         text(72,500,1,44,value,INK);
-        text(72,536,1,44,"A toggles a row. Plus starts. Touch works.",MUTED);
+        text(72,536,1,44,t("A toggles a row. Plus starts. Touch works.",
+                            "A 切换勾选，Plus 开始，也可直接点。"),MUTED);
         button(&begin,PINK);
         button(&back,PAPER);
-        text(320,644,1,50,"Each part is packed into 2 GiB TAR files.",MUTED);
+        text(320,644,1,50,t("Each part is packed into 2 GiB TAR files.",
+                             "每个分卷最大 2 GiB，以 TAR 打包。"),MUTED);
     } else if (view.screen == Copying) {
         round_rect(48,152,1184,70,24,PAPER);
         text(72,180,1,70,view.stage,BERRY);
@@ -208,53 +295,60 @@ void ui_render(uint32_t *pixels, unsigned stride)
         double elapsed = (view.now-view.started)/1000000000.0;
         double mib = (view.previous_bytes+view.bytes)/(1024.0*1024.0);
         snprintf(value,sizeof(value),"%u",view.previous_files+view.files);
-        metric(48,"FILES PACKED",value,"little pieces");
+        metric(48,t("FILES PACKED","已打包文件"),value,t("little pieces","个小文件"));
         snprintf(value,sizeof(value),"%.1f",mib);
-        metric(352,"MiB PACKED",value,"uncompressed");
+        metric(352,t("MiB PACKED","已打包 MiB"),value,t("uncompressed","未压缩"));
         snprintf(value,sizeof(value),"%.2f",view.recent_rate);
         double average = elapsed > 0 ? mib/elapsed : 0.0;
         /* 15 glyphs fit the card; a 4-digit rate would eat the unit. */
         if (average >= 1000.0)
-            snprintf(detail,sizeof(detail),"avg 999+ MiB/s");
+            snprintf(detail,sizeof(detail),"%s",t("avg 999+ MiB/s","均 999+ MiB/s"));
         else
-            snprintf(detail,sizeof(detail),"avg %.1f MiB/s",average);
-        metric(656,"NOW MiB/s",value,detail);
+            snprintf(detail,sizeof(detail),t("avg %.1f MiB/s","均 %.1f MiB/s"),average);
+        metric(656,t("NOW MiB/s","当前 MiB/s"),value,detail);
         snprintf(value,sizeof(value),"%02" PRIu64 ":%02" PRIu64 ":%02" PRIu64,
                  seconds/3600,seconds/60%60,seconds%60);
-        metric(960,"ELAPSED",value,"nice and easy");
+        metric(960,t("ELAPSED","已用时间"),value,t("nice and easy","慢慢来"));
         round_rect(48,406,1184,18,9,PINK);
         unsigned pos = (unsigned)((view.now-view.started)/10000000ULL%2088);
         if (pos>1044) pos=2088-pos;
         round_rect(48+(int)pos,406,140,18,9,BERRY);
-        text(48,440,1,74,"Activity, not percentage - total size is unknown.",MUTED);
+        text(48,440,1,74,t("Activity, not percentage - total size is unknown.",
+                            "这是活动指示，不是百分比，总量未知。"),MUTED);
         round_rect(48,474,1184,52,16,PAPER);
-        text(64,492,1,8,"File",BERRY);
+        text(64,492,1,8,t("File","文件"),BERRY);
         text(160,492,1,66,view.current,MUTED);
         round_rect(48,544,952,116,20,PAPER);
-        text(68,554,1,40,"FRESHLY PACKED",BERRY);
+        text(68,554,1,40,t("FRESHLY PACKED","最近打包"),BERRY);
         unsigned visible=view.recent_count<RECENT_FILES?view.recent_count:RECENT_FILES;
         for(unsigned i=0;i<visible;++i)
             text(68,578+(int)i*20,1,56,view.recent[(view.recent_count-1-i)%RECENT_FILES],MUTED);
         button(&cancel,PINK);
-        text(1032,654,1,12,"No resume.",MUTED);
-        text(48,686,1,74,"SD-only log: /switch/OunceCake/dump.log",MUTED);
+        text(1032,654,1,12,t("No resume.","不支持续传。"),MUTED);
+        text(48,686,1,74,t("SD-only log: /switch/OunceCake/dump.log",
+                            "只写入 SD 的日志：/switch/OunceCake/dump.log"),MUTED);
     } else {
         round_rect(48,152,1184,128,24,view.screen==Finished&&!view.status?MINT:PINK);
         const char *heading=view.screen==Status?view.heading:
-            view.status?"Copy stopped":view.active?"All packed!":"See you next slice!";
-        text(80,180,2,34,heading,INK);
-        text(80,238,1,69,view.screen==Status?"Read-only mounts. All output stays on SD.":
-             view.status?"Partial files stay safe. Full error details are in dump.log.":
-             view.active?"Join the TAR parts and extract them on your PC.":"No dump was started.",MUTED);
+            view.status?t("Copy stopped","导出已停止"):
+            view.active?t("All packed!","全部打包完成！"):t("See you next slice!","下次再切一块！");
+        text(80,180,2,36,heading,INK);
+        text(80,238,1,69,view.screen==Status?t("Read-only mounts. All output stays on SD.",
+                                                "只读挂载，产物只写在 SD 卡。"):
+             view.status?t("Partial files stay safe. Full error details are in dump.log.",
+                            "已写出的分卷会保留，详细错误见 dump.log。"):
+             view.active?t("Join the TAR parts and extract them on your PC.",
+                            "把分卷拷到 PC 后拼接解压。"):t("No dump was started.","没有开始导出。"),MUTED);
         round_rect(48,308,1184,284,24,PAPER);
-        text(72,330,1,30,"RUN NOTES",BERRY);
+        text(72,330,1,30,t("RUN NOTES","运行记录"),BERRY);
         unsigned visible=view.log_count<LOG_LINES?view.log_count:LOG_LINES;
         for(unsigned i=0;i<visible;++i)
             text(72,366+(int)i*24,1,69,view.messages[(view.log_count-visible+i)%LOG_LINES],MUTED);
         if(view.active)
             text(48,636,1,54,view.destination,MUTED);
         if(view.screen==Finished) button(&done,PINK);
-        text(48,686,1,74,"SD-only log: /switch/OunceCake/dump.log",MUTED);
+        text(48,686,1,74,t("SD-only log: /switch/OunceCake/dump.log",
+                            "只写入 SD 的日志：/switch/OunceCake/dump.log"),MUTED);
     }
 }
 
@@ -271,7 +365,7 @@ static UiAction hit(int x,int y)
             if(contains(buttons[i],x,y)) return buttons[i]->action;
     } else if(view.screen==Scope) {
         for(int i=0;i<view.scope_count&&i<SCOPE_ROWS;++i) {
-            const Button row={ROW_X,ROW_Y+i*ROW_GAP,ROW_W,ROW_H,UiToggle,""};
+            const Button row={ROW_X,ROW_Y+i*ROW_GAP,ROW_W,ROW_H,UiToggle,"",""};
             if(contains(&row,x,y)) {
                 view.scope_selected=i;
                 return UiToggle;
@@ -307,13 +401,18 @@ void ui_message(const char *message)
         size_t length=end?(size_t)(end-message):strlen(message);
         if(length) {
             char *line=view.messages[view.log_count++%LOG_LINES];
-            size_t used=length<69?length:69;
-            for(size_t i=0;i<used;++i) {
-                unsigned char c=(unsigned char)message[i];
-                line[i]=c>=32&&c<=126?(char)c:'?';
+            /* Log lines may be Chinese now, so cut on a UTF-8 boundary
+               instead of dropping non-ASCII bytes into '?'. */
+            if(length>LOG_BYTES-1) {
+                size_t cut=LOG_BYTES-4;
+                while(cut>0&&((unsigned char)message[cut]&0xc0)==0x80) --cut;
+                memcpy(line,message,cut);
+                memcpy(line+cut,"...",3);
+                line[cut+3]=0;
+            } else {
+                memcpy(line,message,length);
+                line[length]=0;
             }
-            if(length>69) memcpy(line+66,"...",3);
-            line[used]=0;
         }
         if(!end) break;
         message=end+1;
@@ -392,7 +491,7 @@ bool ui_progress(uint64_t bytes,unsigned files,const char *filename,uint64_t now
 {
     bool completed=files>view.files;
     bool redraw=now_ns-view.drawn>=500000000ULL;
-    if(completed||redraw) display_name(view.current,filename);
+    if(completed||redraw) display_name(view.current,sizeof(view.current),filename);
     if(completed) {
         strcpy(view.recent[view.recent_count%RECENT_FILES],view.current);
         view.recent_count++;

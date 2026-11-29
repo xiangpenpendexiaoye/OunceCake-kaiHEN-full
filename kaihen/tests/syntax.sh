@@ -9,7 +9,7 @@ mock_dir="$here/mock"
 cc=${CC:-cc}
 status=0
 
-for file in main oz_ncm oz_es oz_error oz_mount ui log; do
+for file in main oz_ncm oz_es oz_error oz_mount oz_text oz_font_cjk ui log; do
     # The mock expands the dispatch options away, so locals that only appear
     # inside ".buffers = {...}" look unused here; the real build uses them.
     if ! $cc -std=c11 -D_GNU_SOURCE -O2 -Wall -Wextra -Werror \

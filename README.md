@@ -101,17 +101,64 @@ content, for example `base/65536/0/romfs.tar.part000000`. `manifest.txt` records
 complete without unpacking anything.
 
 Building needs [ounce-devkit](https://github.com/ouncebrew/ounce-devkit) 20261117
-and devkitPro's `switch-libarchive` package.
+and devkitPro's `switch-libarchive` package. On-screen text is written as
+`t("English", "中文")`, and the Chinese glyphs live in a 16x16 bitmap table that
+`tools/make_cjk_font.py` harvests from those literals; rerun it after editing any
+Chinese string, and `--check` reports a stale table.
 Build with `DEVKITPRO=/path/to/devkitpro make -C kaihen`, then copy
 `kaihen/ouncecake-card.nro` to `sdmc:/switch/ouncecake-card.nro`.
 
-Launch it through kaiHEN's hbmenu. The first screen lists every installed
-application with the storage it lives on; tap Prev/Next, or use Up/Down and A.
-The second screen picks what to dump: BASE, UPDATES, DLC and DLC UPDATES start
-enabled except DLC updates. A toggles the highlighted row, Plus (or the Start
-button) begins, B goes back. A layer that cannot be read is logged and skipped,
-and the remaining layers still run, so one broken update never costs you the
-whole dump.
+### Screens and controls
+
+The UI follows the console's system language: Simplified or Traditional Chinese
+shows Chinese, everything else English. The English screens:
+
+**1. Pick a title**
+
+![Title selection screen](docs/screenshots/en-1-title.png)
+
+The first screen lists every installed application with the storage it lives on
+(internal memory, SD card or game card). Tap `< Prev` / `Next >`, or use the D-pad
+and A.
+
+**2. Pick what to dump**
+
+![Scope selection screen](docs/screenshots/en-2-scope.png)
+
+Four toggleable rows: BASE, UPDATES, DLC and DLC UPDATES. The first three start
+enabled and DLC updates start off, since most people want the base and its
+updates first. A toggles the highlighted row, Plus begins, B goes back.
+
+**3. While it runs**
+
+![Progress screen](docs/screenshots/en-3-copying.png)
+
+The top strip names the current stage (which content, which layer, which
+directory). The four cards show files packed, MiB packed, current and average
+throughput, and elapsed time; below them are the current file and the files
+packed recently. The bar indicates activity, not percentage: working out a total
+would need an extra scan, which the tool does not do.
+
+**4. Done**
+
+![Result screen](docs/screenshots/en-4-done.png)
+
+A green banner reading "All packed!" means success. The pink "Copy stopped" means
+the run failed or B was pressed; whatever was already written stays. The output
+directory is shown at the bottom, and B returns to hbmenu.
+
+#### Buttons
+
+| Input | Action |
+|---|---|
+| D-pad | Move between titles or toggle rows |
+| A | Confirm a title, toggle a row |
+| Plus | Start the dump |
+| B | Go back one screen, stop a dump |
+| Touch | Every button and every row is tappable |
+
+A layer that cannot be read is logged and skipped while the rest of the dump
+continues, so one broken update never costs you the whole run.
 
 ### Title keys
 

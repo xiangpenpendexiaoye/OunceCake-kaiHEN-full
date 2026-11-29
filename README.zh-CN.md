@@ -39,6 +39,8 @@
 | `kaihen/source/oz_ncm.c` | 跨 NAND / SD / 卡带枚举 base、update、DLC、DLC 补丁的记录与内容 | `engine/content.cjs` 的 `discover*` / `resolveContent` |
 | `kaihen/source/oz_mount.c` | 挂 RomFS（fs type 1=Program、6=Data）与 ExeFS（经 kaiHEN loader root，任意 storage） | `engine/program.cjs`、原 `card.c`/`romfs.c`/`exefs.c` |
 | `kaihen/source/oz_es.c` | 挂载失败时向 ES 申请标题密钥（content storage cmd 20 → ES cmd 503） | `engine/program.cjs` 的 `prepareInstalledLicense` |
+| `kaihen/source/oz_text.c` | 读系统语言，决定界面用中文还是英文 | 新增 |
+| `kaihen/source/oz_font_cjk.c` | 16×16 中文点阵字库，只含界面用到的字形（`tools/make_cjk_font.py` 生成） | 新增 |
 | `kaihen/source/main.c` | 规划分层、逐层挂载打包、失败软跳过、写 manifest | `engine/dlc.cjs` + `fs-context.cjs` 的编排逻辑 |
 | `kaihen/source/ui.c` | 标题屏（含来源 storage）、范围勾选屏、进度屏 | — |
 
@@ -66,7 +68,47 @@ sdmc:/switch/OunceCake/dumps/<应用 id>[-NNN]/
 
 构建需要 [ounce-devkit](https://github.com/ouncebrew/ounce-devkit) 20261117 与 devkitPro 的 `switch-libarchive` 包。用 `DEVKITPRO=/path/to/devkitpro make -C kaihen` 构建，然后把 `kaihen/ouncecake-card.nro` 复制到 `sdmc:/switch/ouncecake-card.nro`。
 
-通过 kaiHEN 的 hbmenu 启动。第一屏列出所有已安装应用及其所在 storage；点 Prev/Next，或用上下键加 A。第二屏选择要导出什么：BASE、UPDATES、DLC 默认开启，DLC 更新默认关闭。A 切换高亮行，Plus（或屏幕上的 Start 按钮）开始，B 返回。某层读不出来会被记录并跳过，其余层继续，所以一个坏掉的更新不会让你整次导出白跑。
+界面文案写成 `t("English", "中文")`，中文字形由 `tools/make_cjk_font.py` 从源码里的中文字面量提取后生成 `oz_font_cjk.c`。**改完任何中文文案都要重跑一次**，`python3 tools/make_cjk_font.py --check` 可检查字库是否过期。
+
+### 界面与操作
+
+界面语言跟随主机系统语言：系统是简体或繁体中文就显示中文，其余显示英文。中文界面如下。
+
+**① 选择标题**
+
+![选择要导出的标题](docs/screenshots/zh-1-title.png)
+
+第一屏列出所有已安装应用，并标注它装在哪里（机身内存 / SD 卡 / 游戏卡）。点 `< 上一页` / `下一页 >` 翻页，或用方向键加 A 确认。
+
+**② 选择导出范围**
+
+![勾选要导出的层](docs/screenshots/zh-2-scope.png)
+
+四行可勾选项：本体、更新、DLC、DLC 更新。前三项默认勾选，DLC 更新默认关闭（多数人先把本体和更新导出来）。A 切换勾选，Plus 开始，B 返回。
+
+**③ 导出中**
+
+![导出进度](docs/screenshots/zh-3-copying.png)
+
+顶部是当前阶段（第几个内容、哪一层、哪个目录），中间四张卡片是已打包文件数、已打包 MiB、实时与平均速度、已用时间，下面依次是当前文件、最近打包的文件列表。进度条只表示"正在工作"，不是百分比——算总量需要额外扫描，工具不做。
+
+**④ 完成**
+
+![导出完成](docs/screenshots/zh-4-done.png)
+
+绿色横幅「全部打包完成！」即成功；粉色「导出已停止」表示中途失败或主动按了 B，已写出的分卷会保留。底部显示输出目录，按 B 返回 hbmenu。
+
+#### 按键
+
+| 按键 | 作用 |
+|---|---|
+| 方向键 | 在标题 / 勾选项之间移动 |
+| A | 确认标题、切换勾选 |
+| Plus | 开始导出 |
+| B | 返回上一屏、中止导出 |
+| 触摸 | 屏幕上所有按钮和整行勾选项都可直接点 |
+
+某一层读不出来只会记 `skip` 并继续，其余层照常导出，所以一个坏掉的更新不会让你整次白跑。
 
 ### 标题密钥
 
