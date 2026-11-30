@@ -13,6 +13,7 @@
 #define PINK RGB(245,211,227)
 #define BERRY RGB(151,55,96)
 #define MINT RGB(215,241,232)
+#define LEAF RGB(28,122,88)
 #define INK RGB(67,48,66)
 #define MUTED RGB(111,91,109)
 #define NAME_WIDTH 63
@@ -78,7 +79,11 @@ static struct {
     char heading[80], name[128], note[48], destination[128], current[NAME_BYTES];
     char recent[RECENT_FILES][NAME_BYTES];
     char messages[LOG_LINES][LOG_BYTES];
+    char facts[2][64];
+    int facts_warn;
+    char marks[SCOPE_ROWS][16];
     bool scope[SCOPE_ROWS];
+    int mark_tone[SCOPE_ROWS];
     int scope_count, scope_selected;
 } view;
 static const uint16_t *font;
@@ -267,6 +272,19 @@ void ui_render(uint32_t *pixels, unsigned stride)
         snprintf(value,sizeof(value),t("Version %" PRIu32,"版本 %" PRIu32),view.version);
         text(80,y,1,42,value,MUTED);
         text(80,y+28,1,42,view.note,MUTED);
+        /* Fixed row: the lines above shift when a title has no name, so a
+           relative offset would collide with the hint text on some titles. */
+        if (view.facts[0][0]) {
+            int fx = 80;
+            for (int f = 0; f < 2; ++f) {
+                if (!view.facts[f][0])
+                    continue;
+                int fw = glyphs(view.facts[f]) * 16 + 28;
+                round_rect(fx, 398, fw, 28, 12, view.facts_warn ? PINK : MINT);
+                text(fx + 14, 404, 1, 44, view.facts[f], INK);
+                fx += fw + 14;
+            }
+        }
         text(80,y+72,1,65,t("Base, updates and add-on content, wherever they live.",
                             "本体、更新与追加内容，不论装在哪里。"),MUTED);
         button(&previous,MINT);
@@ -292,6 +310,15 @@ void ui_render(uint32_t *pixels, unsigned stride)
             if(on) rect(ROW_X+23,y+21,10,6,PAPER);
             text(ROW_X+56,y+16,1,22,t(scope_name[i][0],scope_name[i][1]),INK);
             text(ROW_X+300,y+16,1,54,t(scope_desc[i][0],scope_desc[i][1]),MUTED);
+            /* Right-aligned against the arrow: the descriptions run to
+               different widths in each language, so a fixed column would
+               either collide with them or leave a ragged edge. */
+            if(view.marks[i][0]) {
+                int mw=glyphs(view.marks[i])*16;
+                text(ROW_X+ROW_W-112-mw,y+16,1,6,view.marks[i],
+                     view.mark_tone[i]==UI_TONE_WARN?BERRY
+                         :view.mark_tone[i]==UI_TONE_OK?LEAF:MUTED);
+            }
             text(ROW_X+ROW_W-96,y+16,1,6,i==view.scope_selected?">":"",BERRY);
         }
         round_rect(48,480,768,116,20,MINT);
@@ -515,6 +542,8 @@ void ui_card(uint64_t id,uint32_t version,int selected,int count)
     view.selected=selected;
     view.count=count;
     view.name[0]=0;
+    view.facts[0][0]=view.facts[1][0]=0;
+    view.facts_warn=0;
     snprintf(view.note,sizeof(view.note),"%s","INSERTED CARTRIDGE");
 }
 
@@ -527,16 +556,33 @@ void ui_title(uint64_t id,uint32_t version,const char *name,const char *note,int
     view.count=count;
     snprintf(view.name,sizeof(view.name),"%s",name?name:"");
     snprintf(view.note,sizeof(view.note),"%s",note?note:"");
+    /* Cleared here so a title without an answer does not inherit the previous
+       one's verdict; ui_facts() fills them right after. */
+    view.facts[0][0]=view.facts[1][0]=0;
+    view.facts_warn=0;
 }
 
-void ui_scope(const char *note,const bool *enabled,int count)
+void ui_facts(const char *verdict,int warn)
+{
+    snprintf(view.facts[0],sizeof(view.facts[0]),"%s",verdict?verdict:"");
+    view.facts[1][0]=0;
+    view.facts_warn=warn;
+}
+
+void ui_scope(const char *note,const bool *enabled,int count,
+              const char *const *marks,const int *tone)
 {
     view.screen=Scope;
     snprintf(view.note,sizeof(view.note),"%s",note?note:"");
     if(count<0) count=0;
     if(count>SCOPE_ROWS) count=SCOPE_ROWS;
     view.scope_count=count;
-    for(int i=0;i<SCOPE_ROWS;++i) view.scope[i]=enabled&&i<count?enabled[i]:false;
+    for(int i=0;i<SCOPE_ROWS;++i) {
+        view.scope[i]=enabled&&i<count?enabled[i]:false;
+        snprintf(view.marks[i],sizeof(view.marks[i]),"%s",
+                 marks&&i<count&&marks[i]?marks[i]:"");
+        view.mark_tone[i]=tone&&i<count?tone[i]:UI_TONE_MUTED;
+    }
     if(view.scope_selected>=count) view.scope_selected=0;
 }
 

@@ -16,7 +16,15 @@ void ui_header(const char *status);
 void ui_card(uint64_t id, uint32_t version, int selected, int count);
 void ui_title(uint64_t id, uint32_t version, const char *name, const char *note,
               int selected, int count);
-void ui_scope(const char *note, const bool *enabled, int count);
+/* The verdict line under a title: whether its content can be extracted, as far
+ * as this console knows. `warn` paints it as a caveat. */
+void ui_facts(const char *verdict, int warn);
+/* `tone` colours each row's mark: UI_TONE_MUTED, UI_TONE_WARN or UI_TONE_OK. */
+#define UI_TONE_MUTED 0
+#define UI_TONE_WARN 1
+#define UI_TONE_OK 2
+void ui_scope(const char *note, const bool *enabled, int count,
+              const char *const *marks, const int *tone);
 void ui_scope_select(int row);
 int ui_scope_selected(void);
 void ui_about(void);

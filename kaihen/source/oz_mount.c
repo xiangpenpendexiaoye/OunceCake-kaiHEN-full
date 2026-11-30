@@ -57,11 +57,16 @@ Result oz_mount_romfs(const char *content_path, u8 attributes, u8 content_type)
         /* Distinguishes "the storage could not be opened" from "the storage
          * opened but holds no readable RomFS" — the second one is expected for
          * a code-only patch program, which simply has no RomFS section.
-         * The storage handle belongs to us, so it has to be closed here: a
-         * leaked handle per attempt is both a session limit and a likely
-         * reason the next attempt of the same content fails again. */
+         *
+         * libnx owns the handle from the moment romfsMountFromStorage is called:
+         * romfsMountCommon closes it on every failure past romfs_alloc, and
+         * romfsUnmount closes it after a success. Closing it here as well was a
+         * double close on each failed layer — harmless once, but the startup
+         * scan fails a whole console's worth of titles in a row. Only the
+         * out-of-memory path still leaves the handle with us. */
         dump_log("Read RomFS header failed for %s: %08x\n", path, (unsigned)rc);
-        serviceClose(&storage.s);
+        if (R_MODULE(rc) == Module_Libnx && R_DESCRIPTION(rc) == LibnxError_OutOfMemory)
+            serviceClose(&storage.s);
         return rc;
     }
     romfs_mounted = true;
@@ -152,8 +157,10 @@ Result oz_mount_exefs(u8 storage, u64 program_id, const char *content_path, u8 a
                  content_path ? content_path : "?", oz_storage_name(storage), rc);
         return rc;
     }
-    if (fsdevMountDevice("code", code_fs) == -1)
+    if (fsdevMountDevice("code", code_fs) == -1) {
+        fsFsClose(&code_fs);
         return MAKERESULT(Module_Libnx, LibnxError_IoError);
+    }
     exefs_mounted = true;
     return 0;
 }

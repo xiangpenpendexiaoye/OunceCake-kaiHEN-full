@@ -25,6 +25,9 @@ static const struct {
     { 0x020a05, "GameCardContentMetaDatabaseNotActive" },
     { 0x001491, "EsTitleKeyNotPrepared" },
     { 0x000691, "EsTitleKeyNotPrepared" },
+    /* ES rejecting the request itself rather than deferring it. Atmosphère
+     * surfaces this same value as error 2001-0123, a generic failure. */
+    { 0x00f601, "EsRequestRejected (generic)" },
 };
 
 const char *oz_result_name(Result rc)

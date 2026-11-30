@@ -259,3 +259,63 @@ Result oz_program_id(const char *content_path, u8 attributes, u64 *out)
     *out = 0;
     return fsGetProgramId(out, content_path, (FsContentAttributes)attributes);
 }
+
+/* NCM content storage command 20: the rights id a content was installed under,
+ * plus the key generation ES would need. Nothing is decrypted; this is a
+ * metadata read, which is why the interface can show it before a dump starts. */
+Result oz_content_rights(u8 storage, const OzContent *content, u8 rights[16], u8 *generation)
+{
+    Service *service = NULL;
+    Result rc = oz_content_storage_service(storage, &service);
+    if (R_FAILED(rc))
+        return rc;
+
+    struct {
+        NcmContentId id;
+        u8 attributes;
+        u8 padding[3];
+    } in;
+    struct {
+        u8 rights[16];
+        u8 generation;
+        u8 padding[3];
+    } out;
+    memset(&in, 0, sizeof(in));
+    memset(&out, 0, sizeof(out));
+    in.id = content->id;
+    in.attributes = content->attributes;
+
+    rc = serviceDispatchInOut(service, 20, in, out);
+    if (R_FAILED(rc))
+        return rc;
+
+    memcpy(rights, out.rights, sizeof(out.rights));
+    *generation = out.generation;
+    return 0;
+}
+
+Result oz_content_encryption(u8 storage, const OzContent *content, OzEncryption *out)
+{
+    *out = OzEncUnknown;
+
+    /* Cartridge content is never installed, so the content manager has no
+     * rights record to read: the card carries its own key and needs no
+     * ticket, which is the one path that has always worked. */
+    if (storage == OZ_STORAGE_GAME_CARD) {
+        *out = OzEncGameCard;
+        return 0;
+    }
+
+    u8 rights[16];
+    u8 generation = 0;
+    Result rc = oz_content_rights(storage, content, rights, &generation);
+    if (R_FAILED(rc))
+        return rc;
+
+    bool empty = true;
+    for (int i = 0; i < (int)sizeof(rights) && empty; ++i)
+        empty = rights[i] == 0;
+
+    *out = empty ? OzEncPlain : OzEncTitleKey;
+    return 0;
+}

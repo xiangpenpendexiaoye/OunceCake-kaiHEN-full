@@ -23,6 +23,10 @@
 #define SCOPE_ROWS 4
 #define PLAN_RECORDS 192
 
+/* The scope screen and the protection probe have to agree on the group order;
+ * OZ_GROUP_BASE..OZ_GROUP_DATA_PATCHES lines up with the rows. */
+_Static_assert(OZ_GROUP_COUNT == SCOPE_ROWS, "scope rows must match the groups");
+
 static PadState pad;
 static Framebuffer framebuffer;
 static FILE *manifest;
@@ -30,6 +34,85 @@ static char stage_text[112];
 static unsigned layer_position, layer_total, layer_skipped;
 static bool cancelled;
 static OzRecord plan_records[PLAN_RECORDS];
+
+/* What the last dump attempt of a title actually did, one mark per group. This
+ * is the only evidence of extractability there is: whether a keyed content can
+ * be read depends on the console's mood, not on the content's metadata. */
+#define RESULTS_PATH "sdmc:/switch/OunceCake/results.txt"
+#define RESULT_OK 'o'
+#define RESULT_BLOCKED 'b'
+#define RESULT_ABSENT '.'
+#define RESULT_NONE '-'
+
+typedef struct {
+    u64 id;
+    char mark[OZ_GROUP_COUNT];
+} OzResult;
+
+static OzResult results[OZ_MAX_TITLES];
+static int result_count;
+
+static OzResult *result_find(u64 id)
+{
+    for (int i = 0; i < result_count; ++i)
+        if (results[i].id == id)
+            return &results[i];
+    return NULL;
+}
+
+/* "<title id hex> <one mark per group>", e.g. "0100abcdef000000 ob--". A whole
+ * missing file just means nothing has been tried on this console yet. */
+static void results_load(void)
+{
+    FILE *file = fopen(RESULTS_PATH, "r");
+    if (!file)
+        return;
+    char line[64];
+    while (result_count < OZ_MAX_TITLES && fgets(line, sizeof(line), file)) {
+        unsigned long long id = 0;
+        char mark[16] = { 0 };
+        if (sscanf(line, "%llx %15s", &id, mark) != 2)
+            continue;
+        OzResult *result = &results[result_count++];
+        memset(result, 0, sizeof(*result));
+        result->id = id;
+        for (int g = 0; g < OZ_GROUP_COUNT; ++g)
+            result->mark[g] = mark[g] ? mark[g] : RESULT_NONE;
+    }
+    fclose(file);
+}
+
+static void results_save(void)
+{
+    FILE *file = fopen(RESULTS_PATH, "w");
+    if (!file)
+        return;
+    fprintf(file, "# title id, then one mark per group: %c worked, %c refused, %c unknown\n",
+            RESULT_OK, RESULT_BLOCKED, RESULT_NONE);
+    for (int i = 0; i < result_count; ++i) {
+        fprintf(file, "%016llx ", (unsigned long long)results[i].id);
+        fwrite(results[i].mark, 1, OZ_GROUP_COUNT, file);
+        fputc('\n', file);
+    }
+    fclose(file);
+}
+
+static void result_set(u64 id, int group, char mark)
+{
+    if (group < 0 || group >= OZ_GROUP_COUNT)
+        return;
+    OzResult *result = result_find(id);
+    if (!result) {
+        if (result_count >= OZ_MAX_TITLES)
+            return;
+        result = &results[result_count++];
+        memset(result, 0, sizeof(*result));
+        result->id = id;
+        for (int g = 0; g < OZ_GROUP_COUNT; ++g)
+            result->mark[g] = RESULT_NONE;
+    }
+    result->mark[group] = mark;
+}
 
 typedef struct {
     OzLayer layers[OZ_MAX_LAYERS];
@@ -115,13 +198,50 @@ static void show_overlay(void (*open)(void))
 static void show_about(void) { show_overlay(ui_about); }
 static void show_help(void)  { show_overlay(ui_help); }
 
-static bool select_title(const OzTitle *titles, int count, int *selected)
+/* Both selection screens need a verdict before the record helpers they are
+ * built on are defined further down. */
+static void probe_protection(u64 title, OzProtection *out);
+static const char *verdict_text(OzVerdict verdict, bool short_form);
+
+static bool select_title(const OzTitle *titles, int count, int *selected,
+                         OzProtection *out)
 {
-    char note[48];
+    char note[48], verdict_line[64];
+    OzProtection protection;
+    u64 probed = 0;
+    bool have_probe = false;
+
     while (appletMainLoop()) {
+        u64 id = titles[*selected].id;
+
+        /* One probe per title, not per redraw: collect() walks every content
+         * metadata database, which is affordable once and not per frame. */
+        if (!have_probe || probed != id) {
+            probe_protection(id, &protection);
+            probed = id;
+            have_probe = true;
+        }
+
+        /* The base speaks for the title. A cartridge's base has no record in the
+         * content manager at all, but the card itself is readable by definition. */
+        OzVerdict verdict = OzVerdictUntested;
+        bool cartridge = (titles[*selected].storages &
+                          (1u << oz_storage_slot(OZ_STORAGE_GAME_CARD))) != 0;
+        if (!protection.present[OZ_GROUP_BASE] && cartridge) {
+            verdict = OzVerdictExportable;
+        } else {
+            for (int group = 0; group < OZ_GROUP_COUNT; ++group)
+                if (protection.present[group]) {
+                    verdict = protection.verdict[group];
+                    break;
+                }
+        }
+
         storage_note(titles[*selected].storages, note, sizeof(note));
-        ui_title(titles[*selected].id, titles[*selected].version, titles[*selected].name,
+        snprintf(verdict_line, sizeof(verdict_line), "%s", verdict_text(verdict, false));
+        ui_title(id, titles[*selected].version, titles[*selected].name,
                  note, *selected, count);
+        ui_facts(verdict_line, verdict == OzVerdictBlocked);
         present();
         for (;;) {
             if (!appletMainLoop())
@@ -139,8 +259,10 @@ static bool select_title(const OzTitle *titles, int count, int *selected)
                 show_help();
                 break;
             }
-            if ((buttons & HidNpadButton_A) || touch == UiStart)
+            if ((buttons & HidNpadButton_A) || touch == UiStart) {
+                *out = protection;
                 return true;
+            }
             if ((buttons & (HidNpadButton_Up | HidNpadButton_Down |
                             HidNpadButton_Left | HidNpadButton_Right)) ||
                 touch == UiPrevious || touch == UiNext) {
@@ -155,15 +277,29 @@ static bool select_title(const OzTitle *titles, int count, int *selected)
     return false;
 }
 
-static bool select_scope(const OzTitle *title, OzScope *scope)
+static bool select_scope(const OzTitle *title, const OzProtection *protection,
+                         OzScope *scope)
 {
     bool enabled[SCOPE_ROWS] = { true, true, true, true };
+    const char *marks[SCOPE_ROWS];
+    int tone[SCOPE_ROWS];
     char note[48];
+
+    for (int row = 0; row < SCOPE_ROWS; ++row) {
+        marks[row] = protection->present[row]
+                         ? verdict_text(protection->verdict[row], true)
+                         : t("-", "无");
+        tone[row] = !protection->present[row] ? UI_TONE_MUTED
+                    : protection->verdict[row] == OzVerdictExportable ? UI_TONE_OK
+                    : protection->verdict[row] == OzVerdictBlocked  ? UI_TONE_WARN
+                                                                    : UI_TONE_MUTED;
+    }
+
     snprintf(note, sizeof(note), "%016" PRIx64 "%s", title->id,
              t(" - A toggles a row", ""));
 
     while (appletMainLoop()) {
-        ui_scope(note, enabled, SCOPE_ROWS);
+        ui_scope(note, enabled, SCOPE_ROWS, marks, tone);
         present();
         for (;;) {
             if (!appletMainLoop())
@@ -248,10 +384,226 @@ static int collect(u64 title, u8 meta_type, OzRecord *out, int max)
     return found;
 }
 
+/* Reads one content for real: mount, do not pack, unmount. This is the only
+ * honest test of extractability, because the console hands the key over (or
+ * does not) at mount time, and nothing in the metadata says which way it went. */
+static bool content_readable(u8 storage, const OzContent *content)
+{
+    char path[FS_MAX_PATH];
+    if (R_FAILED(oz_content_path(storage, &content->id, path, sizeof(path))))
+        return false;
+
+    if (content->content_type != NcmContentType_Program) {
+        if (R_FAILED(oz_mount_romfs(path, content->attributes, content->content_type)))
+            return false;
+        oz_unmount_romfs();
+        return true;
+    }
+
+    u64 program_id = 0;
+    if (R_FAILED(oz_program_id(path, content->attributes, &program_id)))
+        return false;
+    if (R_FAILED(oz_mount_exefs(storage, program_id, path, content->attributes)))
+        return false;
+    oz_unmount_exefs();
+    return true;
+}
+
+/* One content is enough: everything under one meta record shares a rights id,
+ * so it shares a key too. Data is tried first because a code-only update has no
+ * RomFS of its own, and the RomFS mount is the cheaper of the two anyway. */
+static bool group_readable(u8 storage, const OzContent *contents, int count)
+{
+    for (int i = 0; i < count; ++i)
+        if (contents[i].content_type != NcmContentType_Program &&
+            content_readable(storage, &contents[i]))
+            return true;
+
+    /* A key that ES has simply not prepared yet is not a refusal, and a dump
+     * would still succeed on it. One ES request plus one retry separates the
+     * two: a dump retries five times because it is about to read gigabytes, the
+     * scan only needs a verdict. */
+    bool worth_retrying = false;
+    for (int i = 0; i < count && !worth_retrying; ++i)
+        if (contents[i].content_type != NcmContentType_Program)
+            worth_retrying = oz_es_prepare(storage, &contents[i]);
+    if (worth_retrying)
+        for (int i = 0; i < count; ++i)
+            if (contents[i].content_type != NcmContentType_Program &&
+                content_readable(storage, &contents[i]))
+                return true;
+
+    for (int i = 0; i < count; ++i)
+        if (contents[i].content_type == NcmContentType_Program &&
+            content_readable(storage, &contents[i]))
+            return true;
+    return false;
+}
+
+/* Decides, per group, whether the bytes can actually be read. `try_mounts` is
+ * set by the startup scan, which can afford one mount per title; the title
+ * screen leaves it off and reads the record instead, so moving the cursor stays
+ * instant. The record selection is build_plan's either way. */
+static void probe_title(u64 title, OzProtection *out, bool try_mounts)
+{
+    static const u8 meta_types[OZ_GROUP_COUNT] = {
+        NcmContentMetaType_Application,
+        NcmContentMetaType_Patch,
+        NcmContentMetaType_AddOnContent,
+        NcmContentMetaType_DataPatch,
+    };
+
+    memset(out, 0, sizeof(*out));
+
+    for (int group = 0; group < OZ_GROUP_COUNT; ++group) {
+        int found = collect(title, meta_types[group], plan_records, PLAN_RECORDS);
+        if (found <= 0)
+            continue;
+
+        int best = 0;
+        for (int i = 1; i < found; ++i)
+            if (plan_records[i].version > plan_records[best].version)
+                best = i;
+
+        OzContent contents[OZ_MAX_CONTENTS];
+        int count = 0;
+        if (R_FAILED(oz_list_contents(plan_records[best].storage, &plan_records[best],
+                                      contents, OZ_MAX_CONTENTS, &count)) ||
+            count <= 0)
+            continue;
+
+        out->present[group] = true;
+        out->storage[group] = plan_records[best].storage;
+
+        /* Every content of the group has to be readable as it is; one keyed
+         * content makes the whole group wait for ES. Checking only the first
+         * one reported a mixed group as plain. */
+        bool direct = true;
+        for (int c = 0; c < count && direct; ++c) {
+            OzEncryption encryption = OzEncUnknown;
+            if (R_FAILED(oz_content_encryption(plan_records[best].storage, &contents[c],
+                                              &encryption)))
+                encryption = OzEncUnknown;
+            direct = encryption == OzEncPlain || encryption == OzEncGameCard;
+        }
+
+        if (direct) {
+            out->verdict[group] = OzVerdictExportable;
+            continue;
+        }
+
+        /* The scan settles the question by trying; the screen, which must not
+         * mount anything, can only repeat what that attempt found. */
+        if (try_mounts) {
+            out->verdict[group] = group_readable(plan_records[best].storage, contents,
+                                                 count)
+                                      ? OzVerdictExportable
+                                      : OzVerdictBlocked;
+            continue;
+        }
+
+        /* Nothing about a keyed content says whether the console will hand the
+         * key over, so this start's scan is the only evidence there is; the
+         * record it left behind is what the screen reads. */
+        const OzResult *result = result_find(title);
+        char mark = result ? result->mark[group] : RESULT_NONE;
+        out->verdict[group] = mark == RESULT_OK    ? OzVerdictExportable
+                              : mark == RESULT_BLOCKED ? OzVerdictBlocked
+                                                       : OzVerdictUntested;
+    }
+}
+
+/* The title screen's read-only view: metadata plus whatever the record says. */
+static void probe_protection(u64 title, OzProtection *out)
+{
+    probe_title(title, out, false);
+}
+
+/* Settles every title before the list is drawn, so the screen can say "yes" or
+ * "no" without the player trying a dump first. The answer is a property of the
+ * console at this moment, not of the title: a key that an earlier dump left
+ * prepared, a storage that was swapped, a sysmodule update that changed what is
+ * refused — so the whole list is measured again on every start instead of being
+ * trusted from the previous run. B stops the rest; what was measured is kept. */
+static void scan_titles(const OzTitle *titles, int count)
+{
+    if (count <= 0)
+        return;
+
+    char stage[112];
+    int done = 0;
+    for (int i = 0; i < count; ++i) {
+        if (!appletMainLoop()) {
+            dump_log("The console asked to stop; the scan ended at %d of %d.\n", done, count);
+            break;
+        }
+
+        ++done;
+        snprintf(stage, sizeof(stage),
+                 t("checking what can be read: %d/%d  %.58s",
+                   "正在检查能否导出：%d/%d  %.58s"),
+                 done, count, titles[i].name);
+        ui_header(stage);
+        present();
+
+        padUpdate(&pad);
+        if (padGetButtonsDown(&pad) & HidNpadButton_B) {
+            dump_log("Scan stopped at %d of %d; the rest keeps its last answer.\n", done, count);
+            break;
+        }
+
+        /* Cleared first: if this title is interrupted midway, it reads as
+         * untested rather than as last run's answer. */
+        for (int group = 0; group < OZ_GROUP_COUNT; ++group)
+            result_set(titles[i].id, group, RESULT_NONE);
+
+        OzProtection protection;
+        probe_title(titles[i].id, &protection, true);
+        for (int group = 0; group < OZ_GROUP_COUNT; ++group) {
+            if (!protection.present[group]) {
+                result_set(titles[i].id, group, RESULT_ABSENT);
+                continue;
+            }
+            result_set(titles[i].id, group,
+                       protection.verdict[group] == OzVerdictBlocked ? RESULT_BLOCKED
+                                                                     : RESULT_OK);
+        }
+
+        /* A cartridge's base is not in the content manager, so the probe above
+         * finds no base for it. The card is readable by definition. */
+        if (!protection.present[OZ_GROUP_BASE] &&
+            (titles[i].storages & (1u << oz_storage_slot(OZ_STORAGE_GAME_CARD))))
+            result_set(titles[i].id, OZ_GROUP_BASE, RESULT_OK);
+
+        /* Written per title, so a power cut mid-scan does not lose the work. */
+        results_save();
+    }
+}
+
+/* The interface's single verdict line. Encryption is deliberately not shown:
+ * every Shop content is encrypted, so saying so is the same sentence on every
+ * digital title and reads like a warning when it is just the format. The only
+ * thing that varies, and the only thing the player acts on, is whether the
+ * bytes actually came out. */
+static const char *verdict_text(OzVerdict verdict, bool short_form)
+{
+    switch (verdict) {
+    case OzVerdictExportable:
+        return short_form ? t("yes", "可导出")
+                          : t("Extract: available", "导出：可导出");
+    case OzVerdictBlocked:
+        return short_form ? t("refused", "被拒")
+                          : t("Extract: refused", "导出：被拒");
+    case OzVerdictUntested:
+    default:
+        return short_form ? t("unchecked", "未检测")
+                          : t("Extract: not checked yet", "导出：尚未检测");
+    }
+}
+
 /* Builds "group" or "group/<slot>". Written with memcpy rather than snprintf:
  * the layer lives in the same static plan the group name is derived from, and
- * GCC's -Wrestrict cannot see that they never overlap once inlined. */
-static void layer_path(char *out, size_t size, const char *group, unsigned slot)
+ * GCC's -Wrestrict cannot see that they never overlap once inlined. */static void layer_path(char *out, size_t size, const char *group, unsigned slot)
 {
     size_t length = strlen(group);
     if (length >= size)
@@ -270,7 +622,8 @@ static bool is_base_group(const char *group)
     return !strncmp(group, "base", 4) && (group[4] == 0 || group[4] == '/');
 }
 
-static int add_layers(OzPlan *plan, const OzRecord *record, const char *group)
+static int add_layers(OzPlan *plan, const OzRecord *record, const char *group,
+                      u8 group_index)
 {
     OzContent contents[OZ_MAX_CONTENTS];
     int count = 0;
@@ -310,6 +663,7 @@ static int add_layers(OzPlan *plan, const OzRecord *record, const char *group)
         layer_path(layer->name, sizeof(layer->name), group, (unsigned)i);
         layer->version = record->version;
         layer->storage = record->storage;
+        layer->group = group_index;
         layer->content_type = contents[i].content_type;
         layer->attributes = contents[i].attributes;
         layer->program = contents[i].content_type == NcmContentType_Program;
@@ -358,7 +712,7 @@ static int build_plan(u64 title, const OzScope *scope, OzPlan *plan)
             snprintf(group, sizeof(group), "base");
             dump_log("Base %016" PRIx64 " v%u on %s\n", plan_records[best].id,
                      plan_records[best].version, oz_storage_name(plan_records[best].storage));
-            add_layers(plan, &plan_records[best], group);
+            add_layers(plan, &plan_records[best], group, OZ_GROUP_BASE);
         }
     }
 
@@ -376,7 +730,7 @@ static int build_plan(u64 title, const OzScope *scope, OzPlan *plan)
             snprintf(group, sizeof(group), "updates/%" PRIu32, plan_records[i].version);
             dump_log("Update v%u on %s\n", plan_records[i].version,
                      oz_storage_name(plan_records[i].storage));
-            add_layers(plan, &plan_records[i], group);
+            add_layers(plan, &plan_records[i], group, OZ_GROUP_UPDATES);
         }
     }
 
@@ -398,7 +752,7 @@ static int build_plan(u64 title, const OzScope *scope, OzPlan *plan)
             dump_log("Add-on content %016" PRIx64 " v%u on %s\n", plan_records[best].id,
                      plan_records[best].version,
                      oz_storage_name(plan_records[best].storage));
-            add_layers(plan, &plan_records[best], group);
+            add_layers(plan, &plan_records[best], group, OZ_GROUP_DLC);
         }
     }
 
@@ -438,7 +792,7 @@ static int build_plan(u64 title, const OzScope *scope, OzPlan *plan)
             dump_log("Add-on patch %016" PRIx64 " v%u on %s -> %s\n", plan_records[best].id,
                      plan_records[best].version, oz_storage_name(plan_records[best].storage),
                      group);
-            add_layers(plan, &plan_records[best], group);
+            add_layers(plan, &plan_records[best], group, OZ_GROUP_DATA_PATCHES);
         }
     }
 
@@ -465,10 +819,15 @@ static Result mount_romfs(const OzLayer *layer, const char *content_path)
 
         u32 canonical = rc & 0x3fffff;
         bool es_prepared = false;
-        /* The console never had to hand out this title key before; ask ES once. */
-        if ((canonical == 0x7d802 || canonical == 0x320002) &&
-            R_SUCCEEDED(oz_es_prepare(layer->storage, &layer->content)))
+        /* The console never had to hand out this title key before; ask ES once.
+         * When ES declines, the next attempt would repeat this exact request
+         * and fail identically, so the layer is given up on here instead of
+         * four more times. */
+        if (canonical == 0x7d802 || canonical == 0x320002) {
+            if (!oz_es_prepare(layer->storage, &layer->content))
+                return rc;
             es_prepared = true;
+        }
 
         if (attempt < ROMFS_MOUNT_ATTEMPTS) {
             dump_log("RomFS attempt %d/%d failed: %08x (%s)%s; retrying with a fresh storage\n",
@@ -496,10 +855,14 @@ static Result mount_code(const OzLayer *layer, const char *content_path, u64 pro
 
         u32 canonical = rc & 0x3fffff;
         bool es_prepared = false;
-        /* A missing title key is the one failure ES can actually fix. */
-        if ((canonical == 0x7d802 || canonical == 0x320002) &&
-            R_SUCCEEDED(oz_es_prepare(layer->storage, &layer->content)))
+        /* A missing title key is the one failure ES can actually fix. A refusal
+         * from ES is final, though: the same loader root would be handed a
+         * content it just declined to license. */
+        if (canonical == 0x7d802 || canonical == 0x320002) {
+            if (!oz_es_prepare(layer->storage, &layer->content))
+                return rc;
             es_prepared = true;
+        }
 
         if (attempt < EXEFS_MOUNT_ATTEMPTS) {
             dump_log("ExeFS attempt %d/%d failed: %08x (%s)%s; retrying with a fresh loader root\n",
@@ -662,6 +1025,7 @@ static int run_dump(void)
 {
     static OzTitle titles[OZ_MAX_TITLES];
     static OzPlan plan;
+    OzProtection protection;
     int status = 1;
     bool log_open = false;
 
@@ -683,15 +1047,27 @@ static int run_dump(void)
     dump_log("Found %d installed application(s).\n", count);
     qsort(titles, (size_t)count, sizeof(*titles), compare_titles);
 
+    /* The title screen reports what the previous attempt on this title did, so
+     * the card has to be up before it is drawn. A missing card is not fatal
+     * yet: the screen just has nothing to report. */
+    bool sd_ready = fsdevGetDeviceFileSystem("sdmc") != NULL;
+    if (!sd_ready && R_SUCCEEDED(fsdevMountSdmc()))
+        sd_ready = true;
+    if (sd_ready && !ensure_directory("sdmc:/switch/OunceCake"))
+        results_load();
+
+    /* One mount per title that has never been decided, before the list is shown. */
+    scan_titles(titles, count);
+
     int selected = 0;
-    if (!select_title(titles, count, &selected)) {
+    if (!select_title(titles, count, &selected, &protection)) {
         status = 0;
         goto done;
     }
     const OzTitle *title = &titles[selected];
 
     OzScope scope = { true, true, true, true };
-    if (!select_scope(title, &scope)) {
+    if (!select_scope(title, &protection, &scope)) {
         status = 0;
         goto done;
     }
@@ -701,7 +1077,7 @@ static int run_dump(void)
         goto done;
     }
 
-    if (!fsdevGetDeviceFileSystem("sdmc") && R_FAILED(fsdevMountSdmc())) {
+    if (!sd_ready) {
         dump_log("Could not mount the SD card.\n");
         goto done;
     }
@@ -747,10 +1123,16 @@ static int run_dump(void)
     }
 
     unsigned dumped = 0;
+    bool group_seen[OZ_GROUP_COUNT] = { false };
+    bool group_failed[OZ_GROUP_COUNT] = { false };
     for (int i = 0; i < plan.count; ++i) {
         OzLayer *layer = &plan.layers[i];
         layer_position = (unsigned)i + 1;
+        if (layer->group < OZ_GROUP_COUNT)
+            group_seen[layer->group] = true;
         int layer_status = dump_layer(layer, title_dir);
+        if (layer_status < 0 && layer->group < OZ_GROUP_COUNT)
+            group_failed[layer->group] = true;
         if (layer_status >= 0) {
             ++dumped;
             dump_log("Layer done: %s%s\n", layer->path,
@@ -779,6 +1161,16 @@ static int run_dump(void)
     dump_log("Finished: %u of %u layer(s) dumped, %u skipped. Output: %s\n",
              dumped, layer_total, layer_skipped, title_dir);
     status = layer_skipped ? 1 : 0;
+
+    /* Remember what each group did, so the next visit to the title screen can
+     * answer "can this come out" with evidence instead of a guess. A cancelled
+     * run records nothing: the groups it never reached did not fail. */
+    if (!cancelled) {
+        for (int g = 0; g < OZ_GROUP_COUNT; ++g)
+            if (group_seen[g])
+                result_set(title->id, g, group_failed[g] ? RESULT_BLOCKED : RESULT_OK);
+        results_save();
+    }
 
 done:
     if (manifest) {
