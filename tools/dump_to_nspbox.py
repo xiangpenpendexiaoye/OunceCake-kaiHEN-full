@@ -31,6 +31,15 @@ That same comparison decides which content of a multi-content layer is extracted
 into the layer root, so a dump whose root content is the patch program still
 produces a bundle NSP Box accepts.
 
+NSP Box can only pack one program per layer, so the contents that lose that
+comparison used to be dropped: a Switch 2 Edition update kept its Switch 1
+program and lost the patch program the console actually executes. They are now
+extracted alongside, under ``<layer>/extra/content-<n>/`` — a name NSP Box's
+``discover`` does not look into, so the bundle still packs as before, and the
+other program survives the conversion. ``--prefer-patch-program`` puts it in the
+layer root instead, for a port that must run what the console runs (such a
+bundle is then *not* one NSP Box will merge, which ``check_ids`` reports).
+
 Nothing is decrypted or repacked: the TAR slices are concatenated in order and
 extracted, which is the same thing ``cat romfs.tar.part* | tar -xf -`` does.
 """
@@ -267,7 +276,28 @@ def completeness(layer: Path) -> tuple[bool, bool]:
     return (has_exefs and has_romfs, has_exefs)
 
 
-def choose_source(layer: Path, family: int | None, label: str) -> Path | None:
+def content_name(layer: Path, path: Path) -> str:
+    """The name a content is known by: "0" for the layer root, else its folder's."""
+    return "0" if path == layer else path.name
+
+
+def contents_of(layer: Path) -> list[Path]:
+    """Every content of a layer that holds slices, the root first."""
+    candidates = [layer] + [path for _, path in numeric_dirs(layer)]
+    return [c for c in candidates if part_files(c, "romfs") or part_files(c, "exefs")]
+
+
+def extra_sources(layer: Path, chosen: Path) -> list[tuple[str, Path]]:
+    """The contents ``chosen`` left out, which NSP Box has no room for."""
+    return [(content_name(layer, path), path) for path in contents_of(layer) if path != chosen]
+
+
+def choose_source(
+    layer: Path,
+    family: int | None,
+    label: str,
+    prefer_patch: bool = False,
+) -> Path | None:
     """The content directory of a layer to extract.
 
     A record with several Program/Data contents writes one of them to the layer
@@ -279,24 +309,37 @@ def choose_source(layer: Path, family: int | None, label: str) -> Path | None:
     same family instead: a Switch 2 Edition update also carries a separate patch
     program (``0400...``) that NSP Box rejects, and that one ships a tiny
     placeholder RomFS, so "the most complete content" would pick the wrong one.
+    ``prefer_patch`` inverts that choice for a port that has to run the program
+    the console runs.
     """
-    candidates = [layer] + [path for _, path in numeric_dirs(layer)]
-    usable = [c for c in candidates if part_files(c, "romfs") or part_files(c, "exefs")]
+    usable = contents_of(layer)
     if not usable:
         return None
 
     if family is not None:
         matching = []
+        patch = []
         for candidate in usable:
             pid = npdm_id(exefs_npdm(candidate))
-            if pid is not None and (pid & FAMILY_MASK) == family:
+            if pid is None:
+                continue
+            if (pid & FAMILY_MASK) == family:
                 matching.append(candidate)
-        if matching:
-            chosen = max(matching, key=lambda c: (completeness(c), c == layer))
-            if chosen != layer:
-                print(f"  {label}: content {chosen.name} carries this title's program id, using it")
+            else:
+                patch.append(candidate)
+        wanted = patch if prefer_patch else matching
+        if wanted:
+            chosen = max(wanted, key=lambda c: (completeness(c), c == layer))
+            if prefer_patch:
+                print(f"  {label}: --prefer-patch-program: using content {content_name(layer, chosen)}, "
+                      f"program {show_id(npdm_id(exefs_npdm(chosen)))}, which NSP Box will not merge")
+            elif chosen != layer:
+                print(f"  {label}: content {content_name(layer, chosen)} carries this title's program id, using it")
             return chosen
-        print(f"  {label}: no content carries this title's program id")
+        if prefer_patch:
+            print(f"  {label}: no content carries a program outside this title's family, nothing to prefer")
+        else:
+            print(f"  {label}: no content carries this title's program id")
 
     # Without a base to compare against, the console layout is the only guide:
     # content 0 sits at the layer root and the others are numbered from 1.
@@ -316,6 +359,32 @@ def extract_layer(extractor: Extractor, source: Path, target: Path, label: str) 
         if not parts:
             continue
         extractor.extract(parts, target / sub, f"{label}/{stem}")
+
+
+def extra_plan(
+    layer: Path,
+    chosen: Path,
+    target: Path,
+    label: str,
+    keep: bool,
+) -> list[tuple[str, Path, Path]]:
+    """Keep the contents NSP Box cannot pack instead of dropping them.
+
+    One program per layer is all a bundle holds, and the console's Switch 2
+    Edition patch program is never the one chosen, so it used to be lost in the
+    conversion. It goes to ``<layer>/extra/content-<n>/``, a folder NSP Box's
+    ``discover`` does not look into: the bundle still packs unchanged.
+    """
+    if not keep:
+        return []
+    extra = extra_sources(layer, chosen)
+    plan = []
+    for name, path in extra:
+        where = target / "extra" / f"content-{name}"
+        print(f"  {label}: content {name} (program {show_id(npdm_id(exefs_npdm(path)))}) "
+              f"does not go in the bundle, kept at {where.as_posix()}")
+        plan.append((f"{label} content {name}", path, where))
+    return plan
 
 
 def check_ids(out: Path) -> list[str]:
@@ -390,6 +459,16 @@ def main(argv: list[str]) -> int:
         action="store_true",
         help="replace characters Windows rejects with '_' instead of stopping",
     )
+    parser.add_argument(
+        "--no-keep-extra",
+        action="store_true",
+        help="drop the contents of a layer NSP Box has no room for (default: keep them under <layer>/extra/)",
+    )
+    parser.add_argument(
+        "--prefer-patch-program",
+        action="store_true",
+        help="put the program outside the base's family (a Switch 2 Edition patch program) in the layer root",
+    )
     parser.add_argument("--dry-run", action="store_true", help="only report the plan")
     parser.add_argument("--force", action="store_true", help="extract into a non-empty output directory")
     args = parser.parse_args(argv)
@@ -441,11 +520,13 @@ def main(argv: list[str]) -> int:
         updates = updates[-1:]
     for version, path in updates:
         label = f"updates/{version}"
-        source = choose_source(path, family, label)
+        source = choose_source(path, family, label, args.prefer_patch_program)
         if source is None:
             print(f"  ! {label}: no romfs/exefs slices, skipped")
             continue
-        plan.append((label, source, Path("updates") / str(version)))
+        where = Path("updates") / str(version)
+        plan.append((label, source, where))
+        plan += extra_plan(path, source, where, label, not args.no_keep_extra)
 
     if dlc_dir.is_dir():
         for dlc in sorted(dlc_dir.iterdir()):
@@ -474,11 +555,13 @@ def main(argv: list[str]) -> int:
                 layers = [newest]
             for version, path, kind in layers:
                 label = f"dlc/{dlc.name}/{version} ({kind})"
-                source = choose_source(path, None, label)
+                source = choose_source(path, None, label, args.prefer_patch_program)
                 if source is None:
                     print(f"  ! {label}: no romfs/exefs slices, skipped")
                     continue
-                plan.append((label, source, Path("dlc") / dlc.name / str(version)))
+                where = Path("dlc") / dlc.name / str(version)
+                plan.append((label, source, where))
+                plan += extra_plan(path, source, where, label, not args.no_keep_extra)
 
     if not plan:
         raise SystemExit("nothing to extract")
