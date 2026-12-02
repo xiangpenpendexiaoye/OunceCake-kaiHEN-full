@@ -32,13 +32,20 @@ into the layer root, so a dump whose root content is the patch program still
 produces a bundle NSP Box accepts.
 
 NSP Box can only pack one program per layer, so the contents that lose that
-comparison used to be dropped: a Switch 2 Edition update kept its Switch 1
-program and lost the patch program the console actually executes. They are now
-extracted alongside, under ``<layer>/extra/content-<n>/`` — a name NSP Box's
-``discover`` does not look into, so the bundle still packs as before, and the
-other program survives the conversion. ``--prefer-patch-program`` puts it in the
-layer root instead, for a port that must run what the console runs (such a
-bundle is then *not* one NSP Box will merge, which ``check_ids`` reports).
+comparison keep the numbered folder the dumper gave them: a Switch 2 Edition
+update that carries both its Switch 1 program and the patch program the console
+actually executes comes out as ``updates/<version>/`` and
+``updates/<version>/1/``, exactly the two folders the dump had. NSP Box's
+``discover`` never descends into sub-directories, so such a bundle is written
+with a ``nup-manifest.json`` — the package list its own extractor emits and
+``discover`` prefers — instead of relying on the folder layout. That list
+registers the second program as its own update package (same version, its own
+title id), so both appear in NSP Box and the conversion drops nothing.
+Packing is unchanged: the merge takes the program belonging to the title, since
+the layer root is listed before its numbered siblings.
+``--prefer-patch-program`` swaps which of the two sits in the layer root, for a
+port that must run what the console runs (such a bundle is then *not* one NSP
+Box will merge, which ``check_ids`` reports).
 
 Nothing is decrypted or repacked: the TAR slices are concatenated in order and
 extracted, which is the same thing ``cat romfs.tar.part* | tar -xf -`` does.
@@ -47,7 +54,9 @@ extracted, which is the same thing ``cat romfs.tar.part* | tar -xf -`` does.
 from __future__ import annotations
 
 import argparse
+import base64
 import io
+import json
 import os
 import re
 import shutil
@@ -368,23 +377,120 @@ def extra_plan(
     label: str,
     keep: bool,
 ) -> list[tuple[str, Path, Path]]:
-    """Keep the contents NSP Box cannot pack instead of dropping them.
+    """Keep the contents NSP Box cannot pack next to the one that goes in.
 
     One program per layer is all a bundle holds, and the console's Switch 2
-    Edition patch program is never the one chosen, so it used to be lost in the
-    conversion. It goes to ``<layer>/extra/content-<n>/``, a folder NSP Box's
-    ``discover`` does not look into: the bundle still packs unchanged.
+    Edition patch program is never the one chosen for the layer root, so it used
+    to be lost in the conversion. It keeps the numbered folder the dumper gave
+    it (``<layer>/1/``), so a layer that had two contents still has two folders
+    after the conversion instead of one folder and a hidden ``extra/``.
+
+    NSP Box's ``discover`` looks for ``exefs``/``romfs`` directly inside the
+    layer folder and does not descend into sub-directories, which is why the
+    numbered sibling is already ignored by the packer — the same reason the
+    dumper can write it there in the first place.
+
+    A layer whose root content lost the comparison has no numbered folder to
+    keep (content 0 lives in the root), so its leftover goes to ``0/``.
     """
     if not keep:
         return []
     extra = extra_sources(layer, chosen)
     plan = []
     for name, path in extra:
-        where = target / "extra" / f"content-{name}"
+        where = target / name
         print(f"  {label}: content {name} (program {show_id(npdm_id(exefs_npdm(path)))}) "
-              f"does not go in the bundle, kept at {where.as_posix()}")
+              f"kept at {where.as_posix()} (NSP Box packs one program per layer)")
         plan.append((f"{label} content {name}", path, where))
     return plan
+
+
+KIND_BY_ROOT = {"base": 0, "updates": 1, "dlc": 2}
+
+
+def package_identity(target: Path) -> tuple[int, int]:
+    """The (kind, version) NSP Box would give a planned folder.
+
+    The version is the one the folder layout carries — the second segment for
+    ``updates/<version>``, the third for ``dlc/<id>/<version>`` — never the
+    numbered content directory that may sit below it.
+    """
+    parts = target.parts
+    kind = KIND_BY_ROOT.get(parts[0].lower(), 0)
+    segment = parts[kind] if len(parts) > kind else ""
+    version = int(segment) if segment.isdecimal() and len(segment) <= 10 else 0
+    return kind, version
+
+
+def manifest_items(root: Path, title: str) -> list[list]:
+    """Presentation metadata for one package, in the shape NSP Box reads.
+
+    Mirrors its ``metadata_for``: the NPDM, the program entry point and the
+    title string. A dump carries no control NACP, so nothing else exists.
+    """
+    items: list[list] = []
+
+    def put(kind: int, data: bytes) -> None:
+        items.append([kind, base64.b64encode(data).decode("ascii")])
+
+    npdm = root / "exefs" / "main.npdm"
+    if npdm.is_file():
+        put(1, npdm.read_bytes())
+    main = root / "exefs" / "main"
+    if main.is_file():
+        with main.open("rb") as handle:
+            head = handle.read(0x60)
+        if len(head) == 0x60 and (head[:4] == b"NSO0" or head[0x10:0x14] == b"NRO0"):
+            put(7, head[0x40:0x60])
+    if title:
+        put(5, title.encode("utf-8"))
+    return items
+
+
+def write_manifest(out: Path, targets: list[Path], title: str) -> Path:
+    """Register every package in the list NSP Box reads instead of the folders.
+
+    Its ``discover`` takes only direct ``updates/<decimal>/`` children and one
+    program each, so a layer carrying two programs — a Switch 2 Edition update
+    ships the Switch 1 program and the ``0400`` one — cannot be expressed as
+    folders: the second would have to reuse the same version directory name.
+    NSP Box's own extractor writes ``nup-manifest.json`` for the same reason and
+    ``discover`` prefers it over the layout, so each program is registered as
+    its own package with its own title id and the version the console reported.
+
+    The layer root is listed before its numbered siblings, which is what makes
+    the packer's ``max(updates, key=version)`` keep the title's own program when
+    two packages share a version.
+    """
+    has_base = any(package_identity(target)[0] == 0 for target in targets)
+    records = []
+    for target in targets:
+        root = out / target
+        npdm = root / "exefs" / "main.npdm"
+        title_id = npdm_id(npdm.read_bytes()) if npdm.is_file() else None
+        if title_id is None:
+            # A data-only layer has no NPDM; its title id is the folder name.
+            for part in reversed(target.parts):
+                if re.fullmatch(r"[0-9A-Fa-f]{16}", part):
+                    title_id = int(part, 16)
+                    break
+        if title_id is None:
+            raise SystemExit(f"{target.as_posix()}: no program id, NSP Box cannot register it")
+        kind, version = package_identity(target)
+        records.append({
+            "path": target.as_posix(),
+            "title_id": f"{title_id:016X}",
+            "version": version,
+            "kind": kind,
+            "flags": int(kind == 1 and not has_base),
+            "metadata": manifest_items(root, title),
+        })
+    path = out / "nup-manifest.json"
+    path.write_text(
+        json.dumps({"format": "NSP Box NUP extraction v1", "packages": records}, indent=2),
+        encoding="utf-8",
+    )
+    return path
 
 
 def check_ids(out: Path) -> list[str]:
@@ -435,6 +541,12 @@ def check_ids(out: Path) -> list[str]:
             )
         elif not has_both(layer):
             print(f"  {label:<17} ExeFS-only update; packing an NSP merges the base RomFS")
+        # A layer holding a second program registers it as its own package, so
+        # NSP Box lists it next to the first one instead of hiding it.
+        if (out / "nup-manifest.json").is_file():
+            for _, sibling in numeric_dirs(layer):
+                print(f"  {label + '/' + sibling.name:<17} {show_id(npdm_program_id(sibling))}"
+                      "  (registered as its own package)")
     return problems
 
 
@@ -462,7 +574,7 @@ def main(argv: list[str]) -> int:
     parser.add_argument(
         "--no-keep-extra",
         action="store_true",
-        help="drop the contents of a layer NSP Box has no room for (default: keep them under <layer>/extra/)",
+        help="drop the contents of a layer NSP Box has no room for (default: keep every content as a numbered folder inside the layer)",
     )
     parser.add_argument(
         "--prefer-patch-program",
@@ -510,6 +622,8 @@ def main(argv: list[str]) -> int:
                 base_source = path
     if base_source is not None:
         plan.append((base_label, base_source, Path("base")))
+        plan += extra_plan(base_source, base_source, Path("base"), base_label,
+                           not args.no_keep_extra)
     base_id = npdm_id(exefs_npdm(base_source)) if base_source else None
     family = base_id & FAMILY_MASK if base_id is not None else None
 
@@ -580,9 +694,23 @@ def main(argv: list[str]) -> int:
         shutil.copy2(manifest, out / "manifest.txt")
 
     print()
+    extracted: list[Path] = []
     for label, source, target in plan:
         print(f"extracting {label}")
         extract_layer(extractor, source, out / target, label)
+        extracted.append(target)
+
+    # Several programs in one layer cannot be written as folders the packer
+    # discovers on its own: the second one would need the same version folder as
+    # the first. Register the whole bundle in the manifest it reads instead, so
+    # NSP Box lists both updates rather than one.
+    manifest_path = out / "nup-manifest.json"
+    if any(" content " in label for label, _, _ in plan):
+        write_manifest(out, extracted, dump.name)
+        print(f"\nregistered {len(extracted)} packages in {manifest_path.name} "
+              "(NSP Box reads that file instead of the folder layout)")
+    elif manifest_path.is_file():
+        manifest_path.unlink()
 
     print(
         f"\n{extractor.files} files, {extractor.directories} directories, "
