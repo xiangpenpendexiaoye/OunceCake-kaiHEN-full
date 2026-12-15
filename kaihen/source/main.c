@@ -822,6 +822,7 @@ static void attach_original_addon(OzPlan *plan, int first_layer, u64 patch_id)
 
     for (int k = first_layer; k < plan->count; ++k) {
         plan->layers[k].has_original = true;
+        plan->layers[k].addon_patch = true;
         plan->layers[k].original_storage = originals[best].storage;
         plan->layers[k].original = contents[pick];
         plan->layers[k].original_id = originals[best].id;
@@ -829,6 +830,69 @@ static void attach_original_addon(OzPlan *plan, int first_layer, u64 patch_id)
     dump_log("Add-on patch %016" PRIx64 " takes its key from add-on %016" PRIx64
              " v%u on %s\n", patch_id, originals[best].id, originals[best].version,
              oz_storage_name(originals[best].storage));
+}
+
+/*
+ * The same idea for a game update: its program content can carry the
+ * original-content mark too, and then ES answers a request for its own rights
+ * id with GAME_ORIGINAL_CONTENT_REQUIRED. The console lends it the key of the
+ * base application's program, so that is the license to ask ES for — the base
+ * record's Program content of the same program index (id offset).
+ *
+ * Without it the update's RomFS mount fails with 0x7d802 (dump.log: "Content
+ * ... requires an original-content mount") even though the base is installed
+ * and its ticket is available.
+ */
+static void attach_original_base(OzPlan *plan, int first_layer, u64 title)
+{
+    static OzRecord bases[PLAN_RECORDS];
+    int found = collect(title, NcmContentMetaType_Application, bases, PLAN_RECORDS);
+    if (found <= 0) {
+        dump_log("Update of %016" PRIx64 ": no base record to take a key from\n", title);
+        return;
+    }
+
+    int best = 0;
+    for (int i = 1; i < found; ++i)
+        if (bases[i].version > bases[best].version)
+            best = i;
+
+    OzContent contents[OZ_MAX_CONTENTS];
+    int count = 0;
+    if (R_FAILED(oz_list_contents(bases[best].storage, &bases[best], contents,
+                                  OZ_MAX_CONTENTS, &count)) ||
+        count <= 0) {
+        dump_log("Update of %016" PRIx64 ": the base lists no content\n", title);
+        return;
+    }
+
+    for (int k = first_layer; k < plan->count; ++k) {
+        OzLayer *layer = &plan->layers[k];
+        if (!layer->program || layer->has_original)
+            continue;
+        int pick = -1;
+        for (int i = 0; i < count; ++i)
+            if (contents[i].content_type == NcmContentType_Program &&
+                contents[i].index == layer->content.index) {
+                pick = i;
+                break;
+            }
+        if (pick < 0)
+            for (int i = 0; i < count; ++i)
+                if (contents[i].content_type == NcmContentType_Program) {
+                    pick = i;
+                    break;
+                }
+        if (pick < 0)
+            continue;
+        layer->has_original = true;
+        layer->original_storage = bases[best].storage;
+        layer->original = contents[pick];
+        layer->original_id = bases[best].id;
+    }
+    dump_log("Update %s takes its key from base %016" PRIx64 " v%u on %s if its "
+             "program needs the original-content mount\n", plan->layers[first_layer].path,
+             bases[best].id, bases[best].version, oz_storage_name(bases[best].storage));
 }
 
 static int build_plan(u64 title, const OzScope *scope, OzPlan *plan)
@@ -868,7 +932,10 @@ static int build_plan(u64 title, const OzScope *scope, OzPlan *plan)
             snprintf(group, sizeof(group), "updates/%" PRIu32, plan_records[i].version);
             dump_log("Update v%u on %s\n", plan_records[i].version,
                      oz_storage_name(plan_records[i].storage));
+            int first_layer = plan->count;
             add_layers(plan, &plan_records[i], group, OZ_GROUP_UPDATES);
+            if (plan->count > first_layer)
+                attach_original_base(plan, first_layer, title);
         }
     }
 
@@ -946,11 +1013,12 @@ static int build_plan(u64 title, const OzScope *scope, OzPlan *plan)
  * first, which is what made the previous attempt fail in the first place. */
 #define ROMFS_MOUNT_ATTEMPTS 5
 
-/* Prepares the title key a layer needs. A data patch has none of its own: its
- * rights id carries the original-content mark and the console lends it the key
- * of the add-on it patches, so that add-on's license is asked for instead —
- * the same fallback engine/program.cjs takes with originalSource when the patch
- * answers GAME_ORIGINAL_CONTENT_REQUIRED. */
+/* Prepares the title key a layer needs. A content whose rights id carries the
+ * original-content mark has no key of its own: the console lends it the key of
+ * the content it patches, so that content's license is asked for instead — an
+ * add-on patch takes the add-on's, an update program the base application's
+ * (the same fallback engine/program.cjs takes with originalSource when the
+ * mount answers GAME_ORIGINAL_CONTENT_REQUIRED). */
 static bool prepare_key(const OzLayer *layer)
 {
     if (oz_es_prepare(layer->storage, &layer->content))
@@ -1062,7 +1130,9 @@ static Result mount_code(const OzLayer *layer, const char *content_path, u64 pro
  * its add-on — which is the only view of that content the console offers. */
 static Result mount_layer_romfs(const OzLayer *layer, const char *content_path)
 {
-    if (!layer->has_original)
+    /* Only an add-on patch is opened through the lr resolver; a game update
+     * that merely borrows the base's license is still opened by path. */
+    if (!layer->addon_patch)
         return mount_romfs(layer, content_path);
 
     char patch_path[FS_MAX_PATH];

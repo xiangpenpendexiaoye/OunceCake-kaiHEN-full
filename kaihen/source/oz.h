@@ -93,11 +93,18 @@ typedef struct {
     bool romfs_missing;  /* set when the RomFS could not be dumped */
     u64 program_id; /* NPDM application id, 0 when it could not be read */
     OzContent content;
-    /* An add-on patch (DataPatch) has no title key of its own: its rights id
-     * carries the original-content mark and the console lends it the key of the
-     * add-on it patches (01007ef00011f803 -> 01007ef00011f003). Kept here so a
-     * refused mount can ask ES for that content instead. */
+    /* A content whose rights id carries the original-content mark (bit 52 of
+     * the second half) has no title key of its own: the console lends it the
+     * key of the content it patches, and ES answers a direct request with
+     * GAME_ORIGINAL_CONTENT_REQUIRED. Kept here so a refused mount can ask ES
+     * for that content instead. Two kinds:
+     *  - an add-on patch takes the add-on's key (01007ef00011f803 ->
+     *    01007ef00011f003) and its merged view is opened through the lr add-on
+     *    resolver (fs 202) — `addon_patch` marks that route;
+     *  - an update's program takes the base application's program key, and is
+     *    still opened by path (fs 206). */
     bool has_original;
+    bool addon_patch;
     u8 original_storage;
     OzContent original;
     u64 original_id; /* the add-on's title id, the DataId fs 202 takes */
