@@ -16,7 +16,7 @@ Supports digital games, game cards, Switch 2 Editions, etc.
 > Read the [legal disclaimer](#legal-disclaimer) before using it.
 >
 > Verified on hardware: the cartridge base, updates, DLC, and a complete dump of
-> The Legend of Zelda: Breath of the Wild (Switch 2 Edition) as of v0.2.16.
+> The Legend of Zelda: Breath of the Wild (Switch 2 Edition) as of v0.2.17.
 > Installed/digital titles still depend on ES handing out the title key. Treat a
 > first run as an experiment and read `dump.log` afterwards.
 
