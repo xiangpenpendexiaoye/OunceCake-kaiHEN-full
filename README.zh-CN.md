@@ -10,7 +10,7 @@
 >
 > 它依赖 kaiHEN——一个由作者自己描述为「开发中、拥有完整系统权限、可能导致主机变砖」的 homebrew 环境。使用前请先读[法律免责声明](#法律免责声明)。
 >
-> 只有在真机上验证过**卡带本体**这一条路径（一台 Switch 2、一张卡带）。更新、DLC 与已安装/数字版标题是本 fork 新增的：发现、挂载与授权步骤都照着上级工具实现，但尚未在主机上验证。第一次运行请当作实验，跑完回看 `dump.log`。
+> 已在真机验证过卡带本体、更新、DLC，以及《塞尔达传说 旷野之息》Switch 2 Edition 的完整导出（v0.2.16）。数字版/已安装标题仍取决于 ES 是否放行标题密钥。第一次运行请当作实验，跑完回看 `dump.log`。
 
 `ouncecake-card.nro` 可从本 fork 的 [releases](../../releases) 下载，或按下文自行构建。
 
@@ -28,7 +28,7 @@
 | DLC | 与本体合成后导出 | 每个追加标题各自一套 |
 | DLC 补丁 | 合成 | 作为 `dlc/<id>/<版本>/` 独立导出 |
 | 数字版 / 机身内存 | 支持 | 实验性，依赖 ES 放行标题密钥 |
-| 输出形态 | 一棵合成树 | 分层 TAR，附 `manifest.txt` 记录每层 ok/skip |
+| 输出形态 | 一棵合成树 | NUP 单文件 / 每层一个 TAR / 解包文件夹，附 `manifest.txt` 记录每层 ok/skip |
 
 为什么不做合成：把 update 叠到 base 上、把 DLC 补丁叠到 DLC 上，靠的是活进程里改 FS 内存状态（上游 `engine/program.cjs`、`engine/fs-context.cjs`、`engine/dlc.cjs`）。NRO 里没有那个被 attach 的游戏进程可打补丁，而导出工具本身也只需要每层的原始分区。所以这里每层单独挂载、单独打包，互不覆盖。
 
@@ -39,7 +39,8 @@
 | `kaihen/source/oz_ncm.c` | 跨 NAND / SD / 卡带枚举 base、update、DLC、DLC 补丁的记录与内容 | `engine/content.cjs` 的 `discover*` / `resolveContent` |
 | `kaihen/source/oz_mount.c` | 挂 RomFS（fs type 1=Program、6=Data）与 ExeFS（经 kaiHEN loader root，任意 storage） | `engine/program.cjs`、原 `card.c`/`romfs.c`/`exefs.c` |
 | `kaihen/source/oz_es.c` | 挂载失败时向 ES 申请标题密钥（content storage cmd 20 → ES cmd 503） | `engine/program.cjs` 的 `prepareInstalledLicense` |
-| `kaihen/source/oz_nacp.c` | 读 NACP 控制数据取应用名，兼容 21.0.0+ 的压缩格式 | 上级工具没有名字，新增 |
+| `kaihen/source/oz_nacp.c` | 读 NACP 控制数据取应用名（兼容 21.0.0+ 压缩表），并读 control NCA 里的 `control.nacp` 与全部 `icon_*.dat`，供 NUP meta 与图标预览使用 | 上级工具没有名字，新增 |
+| `kaihen/source/oz_nup.c` | 写 NUP v1 容器：TOC、逐文件 SHA-256、每包 meta TLV、uuid | 上级工具没有 NUP 写出，新增 |
 | `kaihen/source/oz_text.c` | 读系统语言，决定界面用中文还是英文 | 新增 |
 | `kaihen/source/oz_font_cjk.c` | 16×16 中文点阵字库，GB2312 全集 + 完整假名，共 7461 字（`tools/make_cjk_font.py` 生成） | 新增 |
 | `kaihen/source/main.c` | 规划分层、逐层挂载打包、失败软跳过、写 manifest | `engine/dlc.cjs` + `fs-context.cjs` 的编排逻辑 |
@@ -48,7 +49,15 @@
 
 ## kaiHEN 导出器（本体 / 更新 / DLC）
 
-`kaihen/` 是一个按需启动的 Switch 2 NRO，不是常驻插件。它读取**任意已安装应用**——卡带、机身内存或 SD 卡——并把该标题的每一层内容各自打成一套 TAR：
+`kaihen/` 是一个按需启动的 Switch 2 NRO，不是常驻插件。它读取**任意已安装应用**——卡带、机身内存或 SD 卡——并把该标题的每一层内容导出。可选三种格式：
+
+| 格式 | 产物 |
+|---|---|
+| **NUP**（默认） | 一个 `<游戏名> [<ID>].nup`：game 包（kind 0）+ 每个 DLC 包（kind 2），带完整的 NACP / 图标 / 名字等 meta |
+| **TAR** | 每层一个 `<层目录>/romfs.tar`、`exefs.tar`（不分卷） |
+| **文件夹** | 每层解包成 `<层目录>/romfs/`、`exefs/` |
+
+分层不变：
 
 - **base**：已安装的最新本体版本。
 - **updates**：每一个已安装的更新版本。
@@ -62,27 +71,33 @@
 ```
 sdmc:/switch/OunceCake/dumps/<应用 id>[-NNN]/
   manifest.txt
-  base/{romfs,exefs}.tar.partNNNNNN
-  updates/<版本>/{romfs,exefs}.tar.partNNNNNN
-  dlc/<追加内容 id>/<版本>/{romfs,exefs}.tar.partNNNNNN
-  dlc/<追加内容 id>/<版本>/{romfs,exefs}.tar.partNNNNNN  <- DLC 补丁也平铺在这里
+  <游戏名> [<ID>].nup                                 <- NUP 格式
+  # 或者 TAR / 文件夹格式：
+  base/{romfs,exefs}.tar   (或 base/romfs/、base/exefs/)
+  updates/<版本>/{romfs,exefs}.tar
+  dlc/<追加内容 id>/<版本>/{romfs,exefs}.tar
+  dlc/<追加内容 id>/<版本>/{romfs,exefs}.tar  <- DLC 补丁也平铺在这里
 ```
 
 本体不写版本目录，DLC 补丁与 DLC 本体同级——这正是 [NSP Box 4.0](https://github.com/smarkyie/NSP-Box) 的 `base/updates/dlc` 约定（它的 `discover()` 只认目录下**直接**含 `exefs/` 或 `romfs/` 的层）。补丁与 DLC 本体的版本号是两套独立计数，撞号时目录版本会顺延一位，真实版本记在 `manifest.txt`。
 
-一个内容记录里若含多个 Program 或 Data 内容——多程序标题，或带多份数据档案的 DLC——只有其中一个能放在层根目录，因为 NSP Box 只读那里的 `exefs/` 与 `romfs/`。content 0 写层根，其余放在编号子目录，例如 `base/1/romfs.tar.part000000`。`manifest.txt` 每层记录 `ok`、`part` 或 `skip`、内容版本，程序内容还带 NPDM ID，例如 `ok   base v0 npdm 0100F2C0115B6000`。
+一个内容记录里若含多个 Program 或 Data 内容——多程序标题，或带多份数据档案的 DLC——只有其中一个能放在层根目录，因为 NSP Box 只读那里的 `exefs/` 与 `romfs/`。content 0 写层根，其余放在编号子目录，例如 `base/1/romfs.tar`。`manifest.txt` 每层记录 `ok`、`part` 或 `skip`、内容版本，程序内容还带 NPDM ID，例如 `ok   base v0 npdm 0100F2C0115B6000`。
 
 到底哪个内容该放根目录，由 PC 端决定：导出时不能先把所有内容的程序 ID 都查一遍——挨个打开它们会给文件系统服务留下一份 code 挂载，随后第一个 RomFS 挂载就再也不返回。`tools/dump_to_nspbox.py` 会从导出的 ExeFS 里重新读出 NPDM ID，把属于本标题的内容提上去；所以即使层根目录恰好是 Switch 2 Edition 附带的独立补丁程序（`0400...`），结果依然正确。
 
-### 转成 nup 归档（NSP Box 4.0）
+### NUP 格式
 
-`romfs.tar.part*` **不是** nup 格式：nup 是 NSP Box / [a55uka-nup](https://github.com/a55uka/nup) 的压缩归档，而这里的分卷只是为了绕过 FAT32 的 4 GiB 单文件限制和目录项限制。先在 PC 上把分卷拼回解开（等价于 `cat romfs.tar.part* | tar -xf -`）：
+选完导出范围后是「导出格式」页，三选一（默认 NUP）：
 
-```sh
-python3 tools/dump_to_nspbox.py "C:/Users/HIGHLEAVES/Desktop/temp/.../dumps/<应用 id>"
-```
+- **NUP** —— 直接写出 SeedSwap / NSP Box 可读的 NUP v1 容器，不必再过 PC。
+  - 文件名 `<游戏名> [<ID>].nup`（`:<>\"/\\|?*` 换成 `_`）。**有 Switch 2 升级包时 ID 用 04 开头的二代包 ID**，例如 `The Legend of Zelda_ Breath of the Wild [04007EF00011E001].nup`。
+  - 包列表：一个 game 包（kind 0）＋每个 DLC 一个包（kind 2）。二代游戏的 game 包就是那个 04 程序：ExeFS 用 Switch 2 程序，RomFS 用 Switch 1 的合并树（与任天堂自家二代 nup 相同的「拍平」布局）。
+  - 每个 game 包的 meta 写全：`0x0002` NACP（0x4000 全文）、`0x0003` 默认图标、`0x0004` 显示版本、`0x0005` 标题名、`0x0006` 发行商、`0x0007` build id、`0x0008` 来源、`0x0009` 各语言标题、`0x000A` 各语言图标（control NCA 里的全部 `icon_*.dat`）。
+  - DLC 包：如果该 add-on 有补丁（DataPatch，id | `0x800`），用它的**合并视图**（fs 202 的 add-on + 补丁），这样补丁里的新文件和 `System/AoCUpgradeVersion.txt` 都在。
+- **TAR** —— 每层一个不分卷的 `romfs.tar` / `exefs.tar`。
+- **文件夹** —— 每层直接解包成目录。
 
-输出默认在 `<dump 目录>-nspbox/`，再到 NSP Box「NUP 工具 → 文件夹 → NUP」选它即可。脚本也能处理旧版 NRO 的 `base/<版本>/` 与 `dlc/<id>/updates/<版本>/` 布局（自动拍平）；默认保留全部版本，`--latest-only` 才只留最新版本。
+选完格式后还有一页「导出 ID 清单」，列出这次会用的最终 ID（BASE / DLC + 版本号），A 或 Plus 确认才开始写。
 
 - 导出会保留一个记录里的全部内容，所以脚本先选出 NPDM 程序 ID 属于本体家族的那个，解包到层根目录；随后打印本体与每个 update 的程序 ID（按 NSP Box 的规则掩码），无法配对时明确报告。
 - content 0 永远在层根目录，其余从 1 开始编号，所以不会出现 `0/` 目录。若这次 dump 里没有 base（base 只能由非本应用导出），脚本无法比对 ID，此时按这个布局信任层根，而不是挑「看起来更完整」的内容；缺 RomFS 的 update 会提示为 ExeFS-only，NSP Box 可以直接接受。
@@ -90,7 +105,7 @@ python3 tools/dump_to_nspbox.py "C:/Users/HIGHLEAVES/Desktop/temp/.../dumps/<应
 - DLC 本体和补丁会以同 ID 的两个版本进入 NUP，`NUP → NSP` 时导出两个 DLC NSP，按版本选装。
 - `.nup` 属于实验性格式，能否挂载取决于模拟器；NSP Box 建议模拟器内存设为 12 GiB。
 
-构建需要 [ounce-devkit](https://github.com/ouncebrew/ounce-devkit) 20261117，以及 devkitPro 的 `switch-libarchive` 与 `switch-zlib` 包（后者用于解开 21.0.0+ 的 NACP 名字表）。用 `DEVKITPRO=/path/to/devkitpro make -C kaihen` 构建，然后把 `kaihen/ouncecake-card.nro` 复制到 `sdmc:/switch/ouncecake-card.nro`。
+构建需要 [ounce-devkit](https://github.com/ouncebrew/ounce-devkit) 20261117，以及 devkitPro 的 `switch-libarchive`、`switch-zlib`（解开 21.0.0+ 的 NACP 名字表）与 `switch-libjpeg-turbo`（标题屏图标预览）包。用 `DEVKITPRO=/path/to/devkitpro make -C kaihen` 构建，然后把 `kaihen/ouncecake-card.nro` 复制到 `sdmc:/switch/ouncecake-card.nro`。
 
 界面文案写成 `t("English", "中文")`。NRO 里没有字体引擎，中文靠一张 16×16 点阵表，由 `tools/make_cjk_font.py` 用 Noto Sans CJK SC 渲染生成：默认收录 GB2312 全部字符（6763 汉字 + 符号与假名）加上完整的平假名、片假名区，共 7461 字，约占二进制 250 KiB。这样界面以后加多少中文都不缺字，多数日文游戏名也能原样显示；代价是每个字约 32 字节。想回到精简版就传 `--charset ui`（只收界面实际用字，约 6 KiB）。`python3 tools/make_cjk_font.py --check` 可检查已提交的字库是否过期。
 
@@ -102,7 +117,7 @@ python3 tools/dump_to_nspbox.py "C:/Users/HIGHLEAVES/Desktop/temp/.../dumps/<应
 
 [![选择要导出的标题](docs/screenshots/zh-1-title.png)](docs/screenshots/zh-1-title.png)
 
-第一屏列出所有已安装应用，从上到下是应用名、十六进制 title id、版本和所在位置（机身内存 / SD 卡 / 游戏卡）。名字来自主机的控制数据（NACP），优先取系统语言那一份；假名和 GB2312 汉字都能画，只有当名字里出现字库外的字（例如繁体字或「伝」「駅」这类日文独有汉字）时，才会自动改用英文名，所以中文系统上偶尔会看到英文名。名字取不到时该行留空，只剩 title id。点 `< 上一页` / `下一页 >` 翻页，或用方向键加 A 确认。右下角的 `关于` 按钮（或手柄的 Minus 键）打开关于页。
+第一屏每屏一个应用：左边是应用名、十六进制 title id、版本与所在位置（机身内存 / SD 卡 / 游戏卡），右边是它的**图标预览**（240×240，取自 control NCA 的 `icon_*.dat`）。名字来自主机的控制数据（NACP），优先取系统语言那一份；假名和 GB2312 汉字都能画，只有当名字里出现字库外的字（例如繁体字或「伝」「駅」这类日文独有汉字）时，才会自动改用英文名，所以中文系统上偶尔会看到英文名。名字取不到时会直接读该标题 control NCA 里的 `control.nacp`（主机对卡带标题的 ns 查询会回 0x5010）。点 `< 上一页` / `下一页 >` 翻页，或用方向键加 A 确认。右下角的 `关于` 按钮（或手柄的 Minus 键）打开关于页。
 
 **② 选择导出范围**
 
@@ -110,27 +125,35 @@ python3 tools/dump_to_nspbox.py "C:/Users/HIGHLEAVES/Desktop/temp/.../dumps/<应
 
 四行可勾选项：本体、更新、DLC、DLC 更新。前三项默认勾选，DLC 更新默认关闭（多数人先把本体和更新导出来）。A 切换勾选，Plus 开始，B 返回。
 
-**③ 导出中**
+**③ 选择导出格式**
+
+NUP / TAR / 文件夹 三行，默认 NUP。上/下移动，A 选定，Plus 直接开始，B 返回。
+
+**④ 导出 ID 清单**
+
+写任何文件之前，先把这次会用的最终 ID 列出来（BASE / DLC + 版本号），例如 `BASE  04007ef00011e001   v1114112`、`DLC   01007ef00011f003   v0`。二代游戏这里看到的就是 04 开头的 ID。A / Plus 开始，B 返回。
+
+**⑤ 导出中**
 
 [![导出进度](docs/screenshots/zh-3-copying.png)](docs/screenshots/zh-3-copying.png)
 
 顶部是当前阶段（第几个内容、哪一层、哪个目录），中间四张卡片是已打包文件数、已打包 MiB、实时与平均速度、已用时间，下面依次是当前文件、最近打包的文件列表。进度条只表示"正在工作"，不是百分比——算总量需要额外扫描，工具不做。
 
-**④ 完成**
+**⑥ 完成**
 
 [![导出完成](docs/screenshots/zh-4-done.png)](docs/screenshots/zh-4-done.png)
 
-绿色横幅「全部打包完成！」即成功；粉色「导出已停止」表示中途失败或主动按了 B，已写出的分卷会保留。底部显示输出目录，按 B 返回 hbmenu。
+绿色横幅「全部打包完成！」即成功；粉色「导出已停止」表示中途失败或主动按了 B，已写出的文件会保留。底部显示输出目录，按 B 返回 hbmenu。
 
-**⑤ 关于**
+**⑦ 关于**
 
 [![关于与致谢](docs/screenshots/zh-5-about.png)](docs/screenshots/zh-5-about.png)
 
 从标题屏点 `关于` 或按 Minus 进入，列出作者、原始应用、本 fork、运行时环境与许可，并致谢上游 `OunceCake`（misshexa66）、`OunceCake-kaiHEN`（P529）和 `kaiHEN`（ouncebrew）的作者。按 B 返回。
 
-**⑥ 使用说明**
+**⑧ 使用说明**
 
-从标题屏点 `说明 [Y]` 或按 Y 进入。页面开头就提示实测限制——base 只能由非本应用导出、update 只能由本应用导出，需要分两次导出再合并；随后说明导出结果是 TAR 分卷、不是 NUP，NSP Box 4.0 无法直接识别，必须先在 PC 上运行 `tools/dump_to_nspbox.py`，再把生成的 `<导出目录>-nspbox` 交给 NSP Box 的「NUP 工具 → 文件夹 → NUP」。页面上还提示本体需有 `exefs/main.npdm`、且 `manifest.txt` 里本体那行必须为 `ok`。按 B 返回。
+从标题屏点 `说明 [Y]` 或按 Y 进入。页面说明三种导出格式（NUP / TAR / 文件夹）、导出前会先列 ID 清单、NUP 的 meta 会写全 NACP 与图标，以及 TAR/文件夹产物可以交给 `tools/dump_to_nspbox.py` 转成 NSP Box 能读的布局。按 B 返回。
 
 #### 按键
 
@@ -162,14 +185,14 @@ RomFS 挂载同样会重试：最多 5 次、间隔 200 ms，每次重试前先�
 
 图形化触摸界面上有柔和色块、蛋糕插画、大号触摸按钮、文件总数、已打包 MiB、近期与平均吞吐、已用时间和近期文件名。按钮在抬手时生效；按住并拖出按钮区域会取消这次点击，且按住不放的触摸不会跨屏触发动作。手柄输入同样可用。每一层是一个阶段（如 `03/12 dlc/... romfs`），计数器在整次运行中累计。错误提示留在结果屏上，完整细节写进 SD 卡日志。进度条表示「有活动」而非百分比：不会为了算总量而额外扫描。打包使用页对齐的 1 MiB 读缓冲与 libarchive 固定的 1 MiB 输出缓冲，内存占用不随导出规模增长。
 
-确认计划后，运行诊断会追加到 `sdmc:/switch/OunceCake/dump.log`。每条都 flush 并 sync；失败记录包含操作、正在处理的源、实际输出分卷、errno、源偏移与归档流偏移，以及 FS/NCM/ES 拒绝时的结果名（`source/oz_error.c`）。缓冲输出的错误可能对应同一归档块里更早的数据，不一定正好是当前源偏移。只记录阶段变化、层结果和错误，不记录每个文件。若 SD 卡已满或不可写，日志也可能写失败；错误仍会留在屏幕上。
+确认计划后，运行诊断会追加到 `sdmc:/switch/OunceCake/dump.log`。每条都 flush 并 sync；失败记录包含操作、正在处理的源、实际输出文件、errno、源偏移与归档流偏移，以及 FS/NCM/ES 拒绝时的结果名（`source/oz_error.c`）。缓冲输出的错误可能对应同一归档块里更早的数据，不一定正好是当前源偏移。只记录阶段变化、层结果和错误，不记录每个文件。若 SD 卡已满或不可写，日志也可能写失败；错误仍会留在屏幕上。
 
-某层失败或导出被取消时，其**部分产物会保留**；重试会使用新的编号目录，并需要足够的剩余空间再放一整份导出。TAR 避开了 FAT32 的目录项数量限制和单文件 4 GiB 限制。每个分卷是同一归档的连续切片，不能单独解压。把某一层的所有分卷拷到 PC 后，在该层目录里执行：
+某层失败或导出被取消时，其**部分产物会保留**；重试会使用新的编号目录，并需要足够的剩余空间再放一整份导出。TAR 不再分卷：每层就是一个 `romfs.tar` / `exefs.tar`（SD 卡需为 exFAT）。把某一层的 tar 拷到 PC 后解压：
 
 ```sh
 mkdir -p romfs exefs
-cat romfs.tar.part* | tar -xf - -C romfs
-cat exefs.tar.part* | tar -xf - -C exefs
+tar -xf romfs.tar -C romfs
+tar -xf exefs.tar -C exefs
 ```
 
 请解压到 PC 的文件系统上，**不要解回 FAT32 的 SD 卡**：原始的密集目录可能放不下。不需要额外合并成一个归档。空目录、长路径、UTF-8 文件名和超过 8 GiB 的文件使用 PAX TAR。挂载接口仍限制完整源路径为 0x301 字节、文件名为 255 字节；无法表示的路径会中止该层而不是跳过。请对导出的未加密游戏文件保密。

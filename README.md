@@ -15,11 +15,10 @@ Supports digital games, game cards, Switch 2 Editions, etc.
 > describe as a work in progress with full system access that can brick a console.
 > Read the [legal disclaimer](#legal-disclaimer) before using it.
 >
-> The cartridge base path is the one that was tested on hardware (one Switch 2,
-> one game card). Updates, DLC and installed/digital titles are new in this fork:
-> the discovery, mounting and licensing steps follow the parent tool, but they
-> have not been verified on a console yet. Treat a first run as an experiment and
-> read `dump.log` afterwards.
+> Verified on hardware: the cartridge base, updates, DLC, and a complete dump of
+> The Legend of Zelda: Breath of the Wild (Switch 2 Edition) as of v0.2.16.
+> Installed/digital titles still depend on ES handing out the title key. Treat a
+> first run as an experiment and read `dump.log` afterwards.
 
 Download `ouncecake-card.nro` from this fork's
 [releases](../../releases), or build it as described below.
@@ -76,7 +75,15 @@ License texts for everything linked into the NRO are listed in
 
 The separate `kaihen/` target is an on-demand Switch 2 NRO, not a resident plugin.
 It reads **any installed application** — game card, internal memory or SD card —
-and packs every content layer of that title into its own TAR set:
+and writes every content layer of that title in one of three formats:
+
+| Format | Output |
+|---|---|
+| **NUP** (default) | one `<title name> [<ID>].nup`: a game package (kind 0) plus one package per DLC (kind 2), with the full NACP / icon / name meta |
+| **TAR** | one `<layer>/romfs.tar` and `exefs.tar` per layer (no splitting) |
+| **Folder** | each layer extracted into `<layer>/romfs/` and `exefs/`
+
+The layering stays the same:
 
 - **base**: the newest installed base version.
 - **updates**: every installed update version.
@@ -100,10 +107,12 @@ cannot read the title ID.
 ```
 sdmc:/switch/OunceCake/dumps/<application-id>[-NNN]/
   manifest.txt
-  base/{romfs,exefs}.tar.partNNNNNN
-  updates/<version>/{romfs,exefs}.tar.partNNNNNN
-  dlc/<add-on-id>/<version>/{romfs,exefs}.tar.partNNNNNN
-  dlc/<add-on-id>/<version>/{romfs,exefs}.tar.partNNNNNN  <- add-on patch, flattened here
+  <title name> [<ID>].nup                              <- NUP format
+  # or TAR / folder format:
+  base/{romfs,exefs}.tar   (or base/romfs/, base/exefs/)
+  updates/<version>/{romfs,exefs}.tar
+  dlc/<add-on-id>/<version>/{romfs,exefs}.tar
+  dlc/<add-on-id>/<version>/{romfs,exefs}.tar  <- add-on patch, flattened here
 ```
 
 The base has no version directory and add-on patches sit next to their add-on:
@@ -117,7 +126,7 @@ A record that holds more than one Program or Data content — multi-program titl
 or a DLC that ships several data archives — can only put one of them at the layer
 root, because NSP Box reads `exefs/` and `romfs/` there and nowhere else. Content
 0 goes to the root and the rest to a numbered subdirectory such as
-`base/1/romfs.tar.part000000`. `manifest.txt` records `ok`, `part` or `skip`,
+`base/1/romfs.tar`. `manifest.txt` records `ok`, `part` or `skip`,
 the content version, and the NPDM id for program contents, e.g.
 `ok   base v0 npdm 0100F2C0115B6000`.
 
@@ -129,22 +138,38 @@ NPDM ids back out of the dumped ExeFS and promotes the content that matches the
 title, so a layer whose root happens to be the separate patch program a Switch 2
 Edition update carries (`0400...`) still comes out right.
 
-### Packing a nup (NSP Box 4.0)
+### NUP output
 
-`romfs.tar.part*` is **not** a nup: a nup is a compressed archive from NSP Box /
-[a55uka-nup](https://github.com/a55uka/nup), while these slices only exist to
-get past FAT32's 4 GiB file and directory-entry limits. Join and extract them on
-a PC first (the same as `cat romfs.tar.part* | tar -xf -`):
+After the scope screen comes an export-format screen with three choices
+(NUP is the default):
 
-```sh
-python3 tools/dump_to_nspbox.py "C:/Users/HIGHLEAVES/Desktop/temp/.../dumps/<application-id>"
-```
+- **NUP** — writes a NUP v1 container SeedSwap and NSP Box can read directly,
+  no PC step needed.
+  - The file is `<title name> [<ID>].nup` (`:<>\"/\\|?*` become `_`). **When the
+    title has a Switch 2 upgrade package the id is the 04-prefixed Switch 2 id**,
+    e.g. `The Legend of Zelda_ Breath of the Wild [04007EF00011E001].nup`.
+  - Packages: one game package (kind 0) plus one per DLC (kind 2). For a Switch 2
+    Edition the game package is that 04 program: the Switch 2 ExeFS with the
+    Switch 1 merged RomFS flattened under it, the same layout Nintendo's own
+    Switch 2 Edition nup uses.
+  - Each game package carries the full meta: `0x0002` NACP (the whole 0x4000),
+    `0x0003` default icon, `0x0004` display version, `0x0005` title name,
+    `0x0006` publisher, `0x0007` build id, `0x0008` source, `0x0009`
+    localized titles and `0x000A` localized icons (every `icon_*.dat` from
+    the control NCA).
+  - A DLC package is packed from the add-on's **merged view** (the DataPatch,
+    id | `0x800`, applied over the add-on through fs 202) when it has one, so
+    the files the patch adds and `System/AoCUpgradeVersion.txt` come along.
+- **TAR** — one unsplit `romfs.tar` / `exefs.tar` per layer.
+- **Folder** — each layer extracted into a directory.
 
-The result goes to `<dump directory>-nspbox/`; pick it in NSP Box under
-**NUP Tools → Folder → NUP**. The script also flattens dumps from older NROs
-that used `base/<version>/` and `dlc/<id>/updates/<version>/`. Every version is
-kept by default; pass `--latest-only` to keep only the newest one.
+An export-id screen follows the format screen and lists the final ids the dump
+will use (BASE / DLC plus version), e.g. `BASE  04007ef00011e001   v1114112`;
+A or Plus confirms before anything is written.
 
+TAR and folder output still go through NSP Box:
+[dump_to_nspbox.py](tools/dump_to_nspbox.py) turns a TAR dump into
+`<dump directory>-nspbox/` (it also reads the older `.partNNNNNN` slices).
 - The dump keeps every content of a record, so the script first picks the one
   whose NPDM program id belongs to the base's family and extracts it into the
   layer root. It then prints the base id and every update id — masked like NSP
@@ -184,16 +209,18 @@ shows Chinese, everything else English. The English screens below
 
 [![Title selection screen](docs/screenshots/en-1-title.png)](docs/screenshots/en-1-title.png)
 
-The first screen lists every installed application: its name, the hex title id,
-the version and the storage it lives on (internal memory, SD card or game card).
-The name comes from the console's control data (NACP) in the system language;
-when that name contains glyphs the built-in bitmap font cannot draw (traditional
-characters or Japanese-only ideographs such as 伝, which fall outside GB2312),
-the tool falls back to the English name, so a Chinese console will occasionally
-show an English title. Kana and GB2312 hanzi are both covered. A title with no
-control data simply leaves the name row empty. Tap `< Prev` / `Next >`, or use
-the D-pad and A. The `About` button at the bottom right (or the Minus button)
-opens the about screen.
+Each screen shows one application: its name, the hex title id, the version and
+the storage it lives on (internal memory, SD card or game card) on the left, and
+a **preview of its icon** (240x240, taken from the `icon_*.dat` of the control
+NCA) on the right. The name comes from the console's control data (NACP) in the
+system language; when that name contains glyphs the built-in bitmap font cannot
+draw (traditional characters or Japanese-only ideographs such as 伝, which fall
+outside GB2312), the tool falls back to the English name, so a Chinese console
+will occasionally show an English title. When no name is available it is read
+from the title's control NCA (`control.nacp`) directly, because the console's ns
+query answers 0x5010 for card titles. Tap `< Prev` / `Next >`, or use the D-pad
+and A. The `About` button at the bottom right (or the Minus button) opens the
+about screen.
 
 **2. Pick what to dump**
 
@@ -203,7 +230,19 @@ Four toggleable rows: BASE, UPDATES, DLC and DLC UPDATES. The first three start
 enabled and DLC updates start off, since most people want the base and its
 updates first. A toggles the highlighted row, Plus begins, B goes back.
 
-**3. While it runs**
+**3. Export format**
+
+Three rows: NUP, TAR, FOLDER (NUP is the default). Up/Down moves, A picks, Plus
+starts right away, B goes back.
+
+**4. Export ids**
+
+Before anything is written the screen lists the final ids the dump will use
+(BASE / DLC plus the version), e.g. `BASE  04007ef00011e001   v1114112` and
+`DLC   01007ef00011f003   v0` — for a Switch 2 Edition this is the 04 id.
+A or Plus starts, B goes back.
+
+**5. While it runs**
 
 [![Progress screen](docs/screenshots/en-3-copying.png)](docs/screenshots/en-3-copying.png)
 
@@ -213,7 +252,7 @@ throughput, and elapsed time; below them are the current file and the files
 packed recently. The bar indicates activity, not percentage: working out a total
 would need an extra scan, which the tool does not do.
 
-**4. Done**
+**6. Done**
 
 [![Result screen](docs/screenshots/en-4-done.png)](docs/screenshots/en-4-done.png)
 
@@ -221,7 +260,7 @@ A green banner reading "All packed!" means success. The pink "Copy stopped" mean
 the run failed or B was pressed; whatever was already written stays. The output
 directory is shown at the bottom, and B returns to hbmenu.
 
-**5. About**
+**7. About**
 
 [![About screen](docs/screenshots/en-5-about.png)](docs/screenshots/en-5-about.png)
 
@@ -230,17 +269,13 @@ names the author, the original app, this fork, the runtime and the licence, and
 credits the authors of OunceCake (misshexa66), OunceCake-kaiHEN (P529) and
 kaiHEN (ouncebrew). B goes back.
 
-**6. Guide**
+**8. Guide**
 
 Reach it from the title screen with the `Guide [Y]` button or the Y button. It
-explains the step people miss: a dump is split TAR parts, not a NUP, and NSP Box
-4.0 cannot read it as-is. Run `tools/dump_to_nspbox.py` on a PC first, then hand
-the resulting `<dump>-nspbox` folder to NSP Box's "NUP tool > Folder > NUP". It
-opens with the observed limitation — the base dumps only from a non-self
-application and updates only from the self application, so dump them in two runs
-and merge — then reminds you that the base needs `exefs/main.npdm` and that the
-base line in `manifest.txt` must read `ok`, not `skip`. B goes back.
-
+explains the three export formats (NUP / TAR / folder), that the final ids are
+shown before the dump starts, that a NUP carries the full NACP and icon meta,
+and that TAR and folder dumps go through `tools/dump_to_nspbox.py` for NSP Box.
+B goes back.
 #### Buttons
 
 | Input | Action |
@@ -311,7 +346,7 @@ with the dump.
 
 After confirming a plan, run diagnostics are appended to
 `sdmc:/switch/OunceCake/dump.log`. Each entry is flushed and synced; failures
-include the operation, source being processed, actual output part, errno, source
+include the operation, source being processed, the output file, errno, source
 offset, and archive-stream offset, plus the result name for FS/NCM/ES rejections
 (`source/oz_error.c`). Buffered output errors may concern earlier data in the
 same archive block, not exactly the current source offset. Only stage changes,
@@ -319,16 +354,15 @@ layer results and errors are logged, not every file. If the SD is full or
 unwritable, logging may also fail; the error remains on screen.
 
 If a layer fails or the dump is cancelled, its **partial output remains**; a
-retry uses a fresh numbered directory and requires enough free space for another
-whole dump. TAR avoids FAT32's per-directory entry limit as well as its 4 GiB
-file limit. Every part is a consecutive slice of one archive, not independently
-extractable. After copying all parts of one layer to a PC, run this inside that
-layer's directory:
+retry uses a fresh numbered directory and needs room for the whole dump again.
+TAR no longer splits: one `romfs.tar` / `exefs.tar` per layer (the SD card is
+expected to be exFAT). Copy the tar of a layer to a PC and extract it:
 
-```sh
+``sh
 mkdir -p romfs exefs
-cat romfs.tar.part* | tar -xf - -C romfs
-cat exefs.tar.part* | tar -xf - -C exefs
+tar -xf romfs.tar -C romfs
+tar -xf exefs.tar -C exefs
+``
 ```
 
 Extract onto the PC's filesystem, **not back onto the FAT32 SD card**: the

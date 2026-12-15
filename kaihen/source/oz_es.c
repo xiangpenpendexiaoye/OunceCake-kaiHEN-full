@@ -114,3 +114,22 @@ bool oz_es_prepare(u8 storage, const OzContent *content)
     dump_log("ES has not prepared this key yet; a later attempt may succeed.\n");
     return true;
 }
+
+/* The same rights read without the ES round trip: a data patch's rights id
+ * carries the original-content mark, and asking ES for that rights id is a
+ * refusal by design (the parent throws GAME_ORIGINAL_CONTENT_REQUIRED). The
+ * caller then asks for the license of the content the patch belongs to. */
+bool oz_es_original_required(u8 storage, const OzContent *content)
+{
+    u8 rights[16];
+    u8 generation = 0;
+    Result rc = oz_content_rights(storage, content, rights, &generation);
+    if (R_FAILED(rc)) {
+        oz_log_result("Read installed content rights identity", rc);
+        return false;
+    }
+
+    u64 tail = 0;
+    memcpy(&tail, rights + 8, sizeof(tail));
+    return (tail & (1ull << 52)) != 0;
+}

@@ -1,8 +1,12 @@
 #include "ui.h"
 
 #include <inttypes.h>
+#include <setjmp.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+
+#include <jpeglib.h>
 
 #include "oz_font_cjk.h"
 #include "oz_text.h"
@@ -23,7 +27,7 @@
 #define NAME_BYTES (NAME_WIDTH * 3 + 1)
 #define LOG_BYTES 200
 
-enum Screen { Status, Selection, Scope, Copying, Finished, About, Help };
+enum Screen { Status, Selection, Scope, Format, Ids, Copying, Finished, About, Help };
 
 /* Buttons carry both languages; button() picks one with t(). */
 typedef struct {
@@ -31,8 +35,8 @@ typedef struct {
     UiAction action;
     const char *en, *zh;
 } Button;
-static const Button previous = {864,252,144,64,UiPrevious,"< Prev","< 上一页"};
-static const Button next = {1032,252,144,64,UiNext,"Next >","下一页 >"};
+static const Button previous = {300,620,144,64,UiPrevious,"< Prev","< 上一页"};
+static const Button next = {456,620,144,64,UiNext,"Next >","下一页 >"};
 static const Button start = {864,504,368,88,UiStart,"Start dump [A]","开始导出 [A]"};
 static const Button begin = {864,504,368,88,UiStart,"Start [Plus]","开始 [Plus]"};
 static const Button back = {48,620,224,64,UiBack,"Back [B]","返回 [B]"};
@@ -65,6 +69,19 @@ static const char *const scope_desc[SCOPE_ROWS][2] = {
     { "patches that belong to add-on content", "属于追加内容的补丁" },
 };
 
+/* Export format, in the order OzFormat numbers them (main.c). */
+#define FORMAT_ROWS 3
+static const char *const format_name[FORMAT_ROWS][2] = {
+    { "NUP", "NUP" },
+    { "TAR", "TAR" },
+    { "FOLDER", "文件夹" },
+};
+static const char *const format_desc[FORMAT_ROWS][2] = {
+    { "one .nup: game, updates and DLC in one file", "单个 .nup：本体、更新与 DLC 一个文件" },
+    { "one .tar per layer, the NSP Box layout", "每层一个 .tar（NSP Box 布局）" },
+    { "extracted files, one directory per layer", "解包成文件夹，每层一个目录" },
+};
+
 static struct {
     enum Screen screen, touch_screen;
     bool active, touching;
@@ -85,6 +102,9 @@ static struct {
     bool scope[SCOPE_ROWS];
     int mark_tone[SCOPE_ROWS];
     int scope_count, scope_selected;
+    int format_selected;
+    char ids[12][96];
+    int id_count;
 } view;
 static const uint16_t *font;
 static uint32_t *canvas;
@@ -177,8 +197,117 @@ static void button(const Button *b, uint32_t color)
          b->y + (b->h - 16) / 2, 1, b->w / 16, label, INK);
 }
 
-static void cake(void)
+/*
+ * The title's icon, straight from the control data (a 1024x1024 JPEG). Kept
+ * decoded in a small RGB buffer: the selected title is the only one drawn, and
+ * libjpeg's DCT-domain scaling gives the 128-pixel copy the card wants without
+ * ever holding the full-size bitmap.
+ */
+#define ICON_SIDE 256
+static uint8_t icon_rgb[ICON_SIDE * ICON_SIDE * 3];
+static int icon_w, icon_h;
+
+struct icon_error {
+    struct jpeg_error_mgr pub;
+    jmp_buf jump;
+};
+
+static void icon_error_exit(j_common_ptr info)
 {
+    struct icon_error *err = (struct icon_error *)info->err;
+    longjmp(err->jump, 1);
+}
+
+static void icon_quiet(j_common_ptr info) { (void)info; }
+
+void ui_icon(const void *jpeg, size_t size)
+{
+    icon_w = icon_h = 0;
+    if (!jpeg || size < 16)
+        return;
+
+    struct jpeg_decompress_struct cinfo;
+    struct icon_error err;
+    cinfo.err = jpeg_std_error(&err.pub);
+    err.pub.error_exit = icon_error_exit;
+    err.pub.output_message = icon_quiet;
+    if (setjmp(err.jump)) {
+        jpeg_destroy_decompress(&cinfo);
+        icon_w = icon_h = 0;
+        return;
+    }
+
+    jpeg_create_decompress(&cinfo);
+    jpeg_mem_src(&cinfo, (const unsigned char *)jpeg, (unsigned long)size);
+    jpeg_read_header(&cinfo, TRUE);
+    cinfo.out_color_space = JCS_RGB;
+    /* DCT scaling: the control icon is 1024x1024 and the card shows it at 240
+     * pixels, so 1/4 (256) is the copy to keep — bigger than the old 128px
+     * thumbnail, small enough to hold in one buffer. */
+    int denom = 1;
+    while (denom < 8 && cinfo.image_width / denom > ICON_SIDE)
+        denom *= 2;
+    cinfo.scale_denom = denom;
+    jpeg_start_decompress(&cinfo);
+
+    int w = (int)cinfo.output_width;
+    int h = (int)cinfo.output_height;
+    if (w <= 0 || h <= 0 || w > ICON_SIDE || h > ICON_SIDE || cinfo.output_components != 3) {
+        jpeg_destroy_decompress(&cinfo);
+        return;
+    }
+    while (cinfo.output_scanline < cinfo.output_height) {
+        JSAMPROW row = icon_rgb + (size_t)cinfo.output_scanline * (size_t)w * 3;
+        jpeg_read_scanlines(&cinfo, &row, 1);
+    }
+    jpeg_finish_decompress(&cinfo);
+    jpeg_destroy_decompress(&cinfo);
+    icon_w = w;
+    icon_h = h;
+}
+
+/* Bilinear scaling: 256 -> 240 is a mild downscale, and a nearest-neighbour
+ * sample leaves visible steps on the icon's edges. */
+static void icon_draw(int x, int y, int side)
+{
+    if (icon_w <= 0 || icon_h <= 0 || side <= 0)
+        return;
+    for (int dy = 0; dy < side; ++dy) {
+        int py = y + dy;
+        if (py < 0 || py >= UI_HEIGHT)
+            continue;
+        int fy = ((2 * dy + 1) * icon_h * 256) / (2 * side) - 128;
+        int y0 = fy >> 8, wy = fy & 255;
+        int y1 = y0 + 1;
+        if (y0 < 0) { y0 = 0; wy = 0; y1 = icon_h > 1 ? 1 : 0; }
+        if (y1 >= icon_h) { y1 = icon_h - 1; wy = 0; }
+        const uint8_t *row0 = icon_rgb + (size_t)y0 * (size_t)icon_w * 3;
+        const uint8_t *row1 = icon_rgb + (size_t)y1 * (size_t)icon_w * 3;
+        for (int dx = 0; dx < side; ++dx) {
+            int px = x + dx;
+            if (px < 0 || px >= UI_WIDTH)
+                continue;
+            int fx = ((2 * dx + 1) * icon_w * 256) / (2 * side) - 128;
+            int x0 = fx >> 8, wx = fx & 255;
+            int x1 = x0 + 1;
+            if (x0 < 0) { x0 = 0; wx = 0; x1 = icon_w > 1 ? 1 : 0; }
+            if (x1 >= icon_w) { x1 = icon_w - 1; wx = 0; }
+            const uint8_t *a = row0 + (size_t)x0 * 3;
+            const uint8_t *b = row0 + (size_t)x1 * 3;
+            const uint8_t *c = row1 + (size_t)x0 * 3;
+            const uint8_t *d = row1 + (size_t)x1 * 3;
+            uint8_t out[3];
+            for (int k = 0; k < 3; ++k) {
+                int top = a[k] * (256 - wx) + b[k] * wx;
+                int bottom = c[k] * (256 - wx) + d[k] * wx;
+                out[k] = (uint8_t)((top * (256 - wy) + bottom * wy) >> 16);
+            }
+            canvas[(size_t)py * pitch + px] = RGB(out[0], out[1], out[2]);
+        }
+    }
+}
+
+static void cake(void){
     round_rect(1082,110,142,12,6,PINK);
     round_rect(1092,62,122,54,12,RGB(238,183,166));
     rect(1092,84,122,10,PAPER);
@@ -262,8 +391,19 @@ void ui_render(uint32_t *pixels, unsigned stride)
         /* The name is the first thing a player recognises; the id below is
            the identifier the dump is keyed on. */
         int y = 220;
+        int name_glyphs = 68;
+        if (icon_w > 0) {
+            /* Right of the card: the title's own icon, so a list of title ids
+               stops being a list of hex strings. The Prev/Next buttons live in
+               the bottom row now, so nothing overlaps the picture. */
+            const int side = 240;
+            const int ix = 1232 - 24 - side, iy = 182;
+            round_rect(ix - 8, iy - 8, side + 16, side + 16, 18, MINT);
+            icon_draw(ix, iy, side);
+            name_glyphs = 52;
+        }
         if (view.name[0]) {
-            text(80,y,1,68,view.name,INK);
+            text(80,y,1,name_glyphs,view.name,INK);
             y += 40;
         }
         snprintf(value,sizeof(value),"%016" PRIx64,view.id);
@@ -285,7 +425,7 @@ void ui_render(uint32_t *pixels, unsigned stride)
                 fx += fw + 14;
             }
         }
-        text(80,y+72,1,65,t("Base, updates and add-on content, wherever they live.",
+        text(80,y+72,1,icon_w>0?52:65,t("Base, updates and add-on content, wherever they live.",
                             "本体、更新与追加内容，不论装在哪里。"),MUTED);
         button(&previous,MINT);
         button(&next,MINT);
@@ -328,8 +468,45 @@ void ui_render(uint32_t *pixels, unsigned stride)
                             "A 切换勾选，Plus 开始，也可直接点。"),MUTED);
         button(&begin,PINK);
         button(&back,PAPER);
-        text(48,692,1,60,t("Each part is packed into 2 GiB TAR files.",
-                             "每个分卷最大 2 GiB，以 TAR 打包。"),MUTED);
+        text(48,692,1,60,t("Each layer becomes a NUP entry, a .tar, or a folder.",
+                             "每层写进 .nup、写成 .tar，或解成文件夹。"),MUTED);
+    } else if (view.screen == Format) {
+        round_rect(48,152,1184,300,24,PAPER);
+        text(80,176,1,40,t("EXPORT FORMAT","导出格式"),BERRY);
+        for(int i=0;i<FORMAT_ROWS;++i) {
+            int y=ROW_Y+i*ROW_GAP;
+            round_rect(ROW_X,y,ROW_W,ROW_H,14,i==view.format_selected?MINT:BG);
+            text(ROW_X+56,y+16,1,22,t(format_name[i][0],format_name[i][1]),INK);
+            text(ROW_X+300,y+16,1,54,t(format_desc[i][0],format_desc[i][1]),MUTED);
+            text(ROW_X+ROW_W-96,y+16,1,6,i==view.format_selected?">":"",BERRY);
+        }
+        round_rect(48,480,768,116,20,MINT);
+        text(72,500,1,44,t("NUP is one file: the game and its DLC.",
+                            "NUP 是单个文件：本体与 DLC 一并装在里面。"),INK);
+        text(72,536,1,44,t("A picks it. Plus starts the dump.",
+                            "A 选择格式，Plus 开始导出。"),MUTED);
+        button(&begin,PINK);
+        button(&back,PAPER);
+        text(48,692,1,60,t("Touch a row, or use Up / Down / A / B.",
+                             "点一行，或用 上/下/A/B 键。"),MUTED);
+    } else if (view.screen == Ids) {
+        round_rect(48,152,1184,300,24,PAPER);
+        text(80,176,1,40,t("EXPORT IDS","导出 ID 清单"),BERRY);
+        for(int i=0;i<view.id_count&&i<8;++i)
+            text(80,226+i*30,1,70,view.ids[i],INK);
+        if(view.id_count>8) {
+            snprintf(value,sizeof(value),"+%d ...",view.id_count-8);
+            text(80,226+8*30,1,20,value,MUTED);
+        }
+        round_rect(48,480,768,116,20,MINT);
+        text(72,500,1,44,t("These are the ids the dump will use.",
+                            "这些就是这次导出的最终 ID。"),INK);
+        text(72,536,1,44,t("A / Plus starts. B goes back.",
+                            "A / Plus 开始，B 返回。"),MUTED);
+        button(&start,PINK);
+        button(&back,PAPER);
+        text(48,692,1,60,t("Check the ids before the dump starts.",
+                             "开始前请确认这些 ID。"),MUTED);
     } else if (view.screen == Copying) {
         round_rect(48,152,1184,70,24,PAPER);
         text(72,180,1,70,view.stage,BERRY);
@@ -407,10 +584,10 @@ void ui_render(uint32_t *pixels, unsigned stride)
               "注意：base 只能由非本应用导出；" },
             { "      updates only from the self application.",
               "      update 只能由本应用导出。" },
-            { "1. Output is split TAR parts (.tar.partNNNNNN).",
-              "1. 产物是 TAR 分卷（.tar.partNNNNNN）。" },
-            { "    It is NOT a NUP and NSP Box cannot read it.",
-              "    它不是 NUP，NSP Box 无法直接识别。" },
+            { "1. Output: NUP (one file), TAR (.tar per layer) or folder.",
+              "1. 导出格式：NUP（单文件）、TAR（每层一个 .tar）或文件夹。" },
+            { "    NUP is ready to install; TAR/folder need tools/.",
+              "    NUP 可直接用；TAR/文件夹仍需 tools/ 处理。" },
             { "2. On a PC, run the converter in tools/:",
               "2. 在 PC 上运行 tools/ 里的转换工具：" },
             { "    python3 tools/dump_to_nspbox.py <dump folder>",
@@ -443,9 +620,9 @@ void ui_render(uint32_t *pixels, unsigned stride)
         text(80,238,1,69,view.screen==Status?t("Read-only mounts. All output stays on SD.",
                                                 "只读挂载，产物只写在 SD 卡。"):
              view.status?t("Partial files stay safe. Full error details are in dump.log.",
-                            "已写出的分卷会保留，详细错误见 dump.log。"):
-             view.active?t("Join the TAR parts and extract them on your PC.",
-                            "把分卷拷到 PC 后拼接解压。"):t("No dump was started.","没有开始导出。"),MUTED);
+                            "已写出的文件会保留，详细错误见 dump.log。"):
+             view.active?t("The dump is on the SD card.",
+                            "导出文件就在 SD 卡上。"):t("No dump was started.","没有开始导出。"),MUTED);
         round_rect(48,308,1184,284,24,PAPER);
         text(72,330,1,30,t("RUN NOTES","运行记录"),BERRY);
         unsigned visible=view.log_count<LOG_LINES?view.log_count:LOG_LINES;
@@ -479,6 +656,19 @@ static UiAction hit(int x,int y)
             }
         }
         if(contains(&begin,x,y)) return UiStart;
+        if(contains(&back,x,y)) return UiBack;
+    } else if(view.screen==Format) {
+        for(int i=0;i<FORMAT_ROWS;++i) {
+            const Button row={ROW_X,ROW_Y+i*ROW_GAP,ROW_W,ROW_H,UiToggle,"",""};
+            if(contains(&row,x,y)) {
+                view.format_selected=i;
+                return UiToggle;
+            }
+        }
+        if(contains(&begin,x,y)) return UiStart;
+        if(contains(&back,x,y)) return UiBack;
+    } else if(view.screen==Ids) {
+        if(contains(&start,x,y)) return UiStart;
         if(contains(&back,x,y)) return UiBack;
     } else if(view.screen==Copying&&contains(&cancel,x,y)) return UiBack;
     else if(view.screen==Finished&&contains(&done,x,y)) return UiBack;
@@ -597,6 +787,36 @@ void ui_scope_select(int row)
 int ui_scope_selected(void)
 {
     return view.scope_selected;
+}
+
+void ui_format(int selected)
+{
+    view.screen=Format;
+    if(selected<0) selected=0;
+    if(selected>=FORMAT_ROWS) selected=FORMAT_ROWS-1;
+    view.format_selected=selected;
+}
+
+void ui_format_select(int row)
+{
+    if(row<0) row=0;
+    if(row>=FORMAT_ROWS) row=FORMAT_ROWS-1;
+    view.format_selected=row;
+}
+
+int ui_format_selected(void)
+{
+    return view.format_selected;
+}
+
+void ui_ids(const char *const *lines, int count)
+{
+    view.screen=Ids;
+    if(count<0) count=0;
+    if(count>12) count=12;
+    view.id_count=count;
+    for(int i=0;i<count;++i)
+        snprintf(view.ids[i],sizeof(view.ids[i]),"%s",lines&&lines[i]?lines[i]:"");
 }
 
 void ui_about(void)

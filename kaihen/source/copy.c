@@ -76,15 +76,12 @@ static int close_part(ArchiveState *state)
 
 static int open_part(ArchiveState *state)
 {
-    if (state->part > 999999)
-        return fail(state, "too many archive parts", EFBIG);
-    int n = snprintf(state->output, sizeof(state->output), "%s.part%06u",
-                     state->prefix, state->part);
+    int n = snprintf(state->output, sizeof(state->output), "%s", state->prefix);
     if (n < 0 || (size_t)n >= sizeof(state->output))
         return fail(state, "archive path too long", ENAMETOOLONG);
     state->fd = open(state->output, O_WRONLY | O_CREAT | O_EXCL, 0666);
     if (state->fd < 0)
-        return fail(state, "create archive part", errno);
+        return fail(state, "create archive", errno);
     state->part_offset = 0;
     return 0;
 }
@@ -96,17 +93,7 @@ static la_ssize_t write_archive(struct archive *writer, void *context,
     const unsigned char *cursor = data;
     size_t left = size;
     while (left) {
-        if (state->part_offset == ARCHIVE_PART_BYTES) {
-            if (close_part(state) != 0)
-                return -1;
-            state->part++;
-            if (open_part(state) != 0)
-                return -1;
-        }
         size_t wanted = left;
-        uint64_t available = ARCHIVE_PART_BYTES - state->part_offset;
-        if (available < wanted)
-            wanted = (size_t)available;
         ssize_t n = write(state->fd, cursor, wanted);
         if (n < 0 && errno == EINTR)
             continue;
@@ -285,6 +272,128 @@ int archive_tree(const char *source, const char *prefix,
     archive_entry_free(state.entry);
     close_part(&state);
     return state.failed ? -1 : 0;
+}
+
+static int extract_fail(const char *operation, const char *path, int error)
+{
+    dump_log("EXTRACT ERROR: %s\n%s\n%s\n", operation, path, strerror(error));
+    errno = error;
+    return -1;
+}
+
+static int extract_file(const char *source, const char *destination, uint64_t *bytes)
+{
+    int input = open(source, O_RDONLY);
+    if (input < 0)
+        return extract_fail("open source", source, errno);
+    int output = open(destination, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    if (output < 0) {
+        int error = errno;
+        close(input);
+        return extract_fail("create destination", destination, error);
+    }
+    int status = 0;
+    for (;;) {
+        ssize_t count = read(input, buffer, sizeof(buffer));
+        if (count < 0 && errno == EINTR)
+            continue;
+        if (count <= 0) {
+            if (count < 0)
+                status = extract_fail("read source", source, errno);
+            break;
+        }
+        size_t accepted = 0;
+        while (accepted < (size_t)count) {
+            ssize_t n = write(output, buffer + accepted, (size_t)count - accepted);
+            if (n < 0 && errno == EINTR)
+                continue;
+            if (n <= 0) {
+                status = extract_fail("write destination", destination, n ? errno : EIO);
+                break;
+            }
+            accepted += (size_t)n;
+            *bytes += (uint64_t)n;
+        }
+        if (status)
+            break;
+    }
+    close(input);
+    if (close(output) != 0 && !status)
+        status = extract_fail("close destination", destination, errno);
+    return status;
+}
+
+static int extract_path(char *path, size_t root_length, const char *destination,
+                        uint64_t *bytes, unsigned *files,
+                        bool (*progress)(uint64_t, unsigned, const char *))
+{
+    struct stat info;
+    if (lstat(path, &info) != 0)
+        return extract_fail("stat source", path, errno);
+    const char *relative = path + root_length;
+    if (*relative == '/')
+        relative++;
+    char target[PATH_LIMIT];
+    int written = snprintf(target, sizeof(target), "%s/%s", destination,
+                           *relative ? relative : ".");
+    if (written < 0 || (size_t)written >= sizeof(target))
+        return extract_fail("destination path too long", path, ENAMETOOLONG);
+
+    if (S_ISDIR(info.st_mode)) {
+        if (mkdir(target, 0777) != 0 && errno != EEXIST)
+            return extract_fail("create directory", target, errno);
+        DIR *dir = opendir(path);
+        if (!dir)
+            return extract_fail("open directory", path, errno);
+        int status = 0;
+        struct dirent *item;
+        while ((item = readdir(dir)) != NULL) {
+            const char *name = item->d_name;
+            if (!strcmp(name, ".") || !strcmp(name, ".."))
+                continue;
+            size_t length = strlen(path);
+            int n = snprintf(path + length, PATH_LIMIT - length, "%s%s",
+                             length && path[length - 1] == '/' ? "" : "/", name);
+            if (n < 0 || (size_t)n >= PATH_LIMIT - length) {
+                path[length] = 0;
+                dump_log("Game path too long: %s/%s\n", path, name);
+                status = extract_fail("source path too long", path, ENAMETOOLONG);
+                break;
+            }
+            status = extract_path(path, root_length, destination, bytes, files, progress);
+            path[length] = 0;
+            if (status)
+                break;
+        }
+        closedir(dir);
+        return status;
+    }
+    if (!S_ISREG(info.st_mode))
+        return 0;
+    if (extract_file(path, target, bytes) != 0)
+        return -1;
+    (*files)++;
+    if (progress && !progress(*bytes, *files, path))
+        return extract_fail("cancelled", path, ECANCELED);
+    return 0;
+}
+
+int extract_tree(const char *source, const char *destination,
+                 bool (*progress)(uint64_t, unsigned, const char *))
+{
+    if (!source || !destination) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (strlen(source) >= PATH_LIMIT)
+        return extract_fail("source path too long", source, ENAMETOOLONG);
+    if (mkdir(destination, 0777) != 0 && errno != EEXIST)
+        return extract_fail("create destination directory", destination, errno);
+    char path[PATH_LIMIT];
+    strcpy(path, source);
+    uint64_t bytes = 0;
+    unsigned files = 0;
+    return extract_path(path, strlen(source), destination, &bytes, &files, progress);
 }
 
 int create_dump_directory(const char *root, uint64_t id, char *path, size_t size)

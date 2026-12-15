@@ -1,6 +1,7 @@
 #include "copy.h"
 #include "log.h"
 #include "oz.h"
+#include "oz_nup.h"
 #include "oz_text.h"
 #include "ui.h"
 
@@ -21,6 +22,8 @@
 #define OUTPUT_ROOT "sdmc:/switch/OunceCake/dumps"
 #define LOG_PATH "sdmc:/switch/OunceCake/dump.log"
 #define SCOPE_ROWS 4
+#define FORMAT_ROWS 3
+#define EXPORT_ID_ROWS 12
 #define PLAN_RECORDS 192
 
 /* The scope screen and the protection probe have to agree on the group order;
@@ -34,6 +37,7 @@ static char stage_text[112];
 static unsigned layer_position, layer_total, layer_skipped;
 static bool cancelled;
 static OzRecord plan_records[PLAN_RECORDS];
+static u64 dump_title; /* the application being dumped, for the lr restore */
 
 /* What the last dump attempt of a title actually did, one mark per group. This
  * is the only evidence of extractability there is: whether a keyed content can
@@ -202,11 +206,49 @@ static void show_help(void)  { show_overlay(ui_help); }
  * built on are defined further down. */
 static void probe_protection(u64 title, OzProtection *out);
 static const char *verdict_text(OzVerdict verdict, bool short_form);
+static int ensure_directory(const char *path);
+
+/* The title screen can write a title's own control data next to the dumps, so a
+ * .nup built from an export carries the console's real NACP (save, journal,
+ * temporary and cache storage, language list, startup user account) instead of
+ * one synthesised from defaults. One title per press: X on the title screen. */
+#define CONTROL_DIR "sdmc:/switch/OunceCake/control"
+
+static void save_control(u64 title, char *out, size_t size)
+{
+    if (ensure_directory(CONTROL_DIR) != 0) {
+        snprintf(out, size, "control data: no '%s'", CONTROL_DIR);
+        dump_log("%s\n", out);
+        return;
+    }
+    Result rc = oz_nacp_save(title, CONTROL_DIR);
+    if (R_FAILED(rc))
+        snprintf(out, size, "control data failed: %08x", rc);
+    else
+        snprintf(out, size, "control data saved: %016llx", (unsigned long long)title);
+    dump_log("%s\n", out);
+}
+
+/* The icon preview on the title screen. The console's control data holds one
+ * 1024x1024 JPEG per language; ui_icon() decodes the first one the title has
+ * and scales it down, and a title without one simply shows no picture. */
+static void load_title_icon(u64 id)
+{
+    static u8 jpeg[0x20000];
+    static NacpStruct nacp;
+    size_t size = 0;
+    Result rc = oz_control_read(id, &nacp, jpeg, sizeof(jpeg), &size);
+    if (R_SUCCEEDED(rc) && size)
+        ui_icon(jpeg, size);
+    else
+        ui_icon(NULL, 0);
+}
 
 static bool select_title(const OzTitle *titles, int count, int *selected,
                          OzProtection *out)
 {
     char note[48], verdict_line[64];
+    char exported[48] = "";
     OzProtection protection;
     u64 probed = 0;
     bool have_probe = false;
@@ -218,6 +260,7 @@ static bool select_title(const OzTitle *titles, int count, int *selected,
          * metadata database, which is affordable once and not per frame. */
         if (!have_probe || probed != id) {
             probe_protection(id, &protection);
+            load_title_icon(id);
             probed = id;
             have_probe = true;
         }
@@ -238,6 +281,8 @@ static bool select_title(const OzTitle *titles, int count, int *selected,
         }
 
         storage_note(titles[*selected].storages, note, sizeof(note));
+        if (exported[0])
+            snprintf(note, sizeof(note), "%s", exported);
         snprintf(verdict_line, sizeof(verdict_line), "%s", verdict_text(verdict, false));
         ui_title(id, titles[*selected].version, titles[*selected].name,
                  note, *selected, count);
@@ -257,6 +302,10 @@ static bool select_title(const OzTitle *titles, int count, int *selected,
             }
             if ((buttons & HidNpadButton_Y) || touch == UiHelp) {
                 show_help();
+                break;
+            }
+            if ((buttons & HidNpadButton_X)) {
+                save_control(id, exported, sizeof(exported));
                 break;
             }
             if ((buttons & HidNpadButton_A) || touch == UiStart) {
@@ -327,6 +376,46 @@ static bool select_scope(const OzTitle *title, const OzProtection *protection,
                 int row = ui_scope_selected();
                 bool previous = (buttons & HidNpadButton_Up) || touch == UiPrevious;
                 ui_scope_select((row + (previous ? SCOPE_ROWS - 1 : 1)) % SCOPE_ROWS);
+                break;
+            }
+            svcSleepThread(16000000);
+        }
+    }
+    return false;
+}
+
+/* Export format, numbered as the ui_format() screen lists them. */
+typedef enum { OzFormatNup = 0, OzFormatTar = 1, OzFormatFolder = 2 } OzFormat;
+
+static bool select_format(OzFormat *format)
+{
+    int selected = (int)*format;
+    while (appletMainLoop()) {
+        ui_format(selected);
+        present();
+        for (;;) {
+            if (!appletMainLoop())
+                return false;
+            padUpdate(&pad);
+            u64 buttons = padGetButtonsDown(&pad);
+            UiAction touch = poll_touch();
+            if ((buttons & HidNpadButton_B) || touch == UiBack)
+                return false;
+            if ((buttons & HidNpadButton_Plus) || touch == UiStart) {
+                *format = (OzFormat)ui_format_selected();
+                return true;
+            }
+            if ((buttons & HidNpadButton_A) || touch == UiToggle) {
+                *format = (OzFormat)ui_format_selected();
+                return true;
+            }
+            if ((buttons & (HidNpadButton_Up | HidNpadButton_Down)) ||
+                touch == UiPrevious || touch == UiNext) {
+                int row = ui_format_selected();
+                bool previous = (buttons & HidNpadButton_Up) || touch == UiPrevious;
+                row = (row + (previous ? FORMAT_ROWS - 1 : 1)) % FORMAT_ROWS;
+                ui_format_select(row);
+                selected = row;
                 break;
             }
             svcSleepThread(16000000);
@@ -693,6 +782,55 @@ static void sort_versions(OzRecord *records, int count)
         }
 }
 
+/* An add-on patch (DataPatch) has no title key of its own: its rights id carries
+ * the original-content mark and the console lends it the key of the add-on it
+ * patches. Nintendo numbers those patches as add-on id + 0x800
+ * (01007ef00011f803 -> 01007ef00011f003), so the add-on is looked up by that id
+ * and remembered on every layer the patch produced. */
+static void attach_original_addon(OzPlan *plan, int first_layer, u64 patch_id)
+{
+    static OzRecord originals[PLAN_RECORDS];
+    u64 addon_id = patch_id & ~0x800ULL;
+    int found = collect(addon_id, NcmContentMetaType_AddOnContent, originals, PLAN_RECORDS);
+    if (found <= 0) {
+        dump_log("Add-on patch %016" PRIx64 ": no add-on %016" PRIx64 " to take a key "
+                 "from; its layer will most likely be skipped\n", patch_id, addon_id);
+        return;
+    }
+
+    int best = 0;
+    for (int i = 1; i < found; ++i)
+        if (originals[i].version > originals[best].version)
+            best = i;
+
+    OzContent contents[OZ_MAX_CONTENTS];
+    int count = 0;
+    if (R_FAILED(oz_list_contents(originals[best].storage, &originals[best], contents,
+                                  OZ_MAX_CONTENTS, &count)) ||
+        count <= 0) {
+        dump_log("Add-on patch %016" PRIx64 ": add-on %016" PRIx64 " lists no content\n",
+                 patch_id, addon_id);
+        return;
+    }
+
+    int pick = 0;
+    for (int i = 0; i < count; ++i)
+        if (contents[i].content_type != NcmContentType_Program) {
+            pick = i;
+            break;
+        }
+
+    for (int k = first_layer; k < plan->count; ++k) {
+        plan->layers[k].has_original = true;
+        plan->layers[k].original_storage = originals[best].storage;
+        plan->layers[k].original = contents[pick];
+        plan->layers[k].original_id = originals[best].id;
+    }
+    dump_log("Add-on patch %016" PRIx64 " takes its key from add-on %016" PRIx64
+             " v%u on %s\n", patch_id, originals[best].id, originals[best].version,
+             oz_storage_name(originals[best].storage));
+}
+
 static int build_plan(u64 title, const OzScope *scope, OzPlan *plan)
 {
     plan->count = 0;
@@ -792,7 +930,10 @@ static int build_plan(u64 title, const OzScope *scope, OzPlan *plan)
             dump_log("Add-on patch %016" PRIx64 " v%u on %s -> %s\n", plan_records[best].id,
                      plan_records[best].version, oz_storage_name(plan_records[best].storage),
                      group);
+            int first_layer = plan->count;
             add_layers(plan, &plan_records[best], group, OZ_GROUP_DATA_PATCHES);
+            if (plan->count > first_layer)
+                attach_original_addon(plan, first_layer, plan_records[best].id);
         }
     }
 
@@ -804,6 +945,21 @@ static int build_plan(u64 title, const OzScope *scope, OzPlan *plan)
  * after a long content-manager session. Each retry drops the storage handle
  * first, which is what made the previous attempt fail in the first place. */
 #define ROMFS_MOUNT_ATTEMPTS 5
+
+/* Prepares the title key a layer needs. A data patch has none of its own: its
+ * rights id carries the original-content mark and the console lends it the key
+ * of the add-on it patches, so that add-on's license is asked for instead —
+ * the same fallback engine/program.cjs takes with originalSource when the patch
+ * answers GAME_ORIGINAL_CONTENT_REQUIRED. */
+static bool prepare_key(const OzLayer *layer)
+{
+    if (oz_es_prepare(layer->storage, &layer->content))
+        return true;
+    if (layer->has_original &&
+        oz_es_original_required(layer->storage, &layer->content))
+        return oz_es_prepare(layer->original_storage, &layer->original);
+    return false;
+}
 
 static Result mount_romfs(const OzLayer *layer, const char *content_path)
 {
@@ -819,12 +975,18 @@ static Result mount_romfs(const OzLayer *layer, const char *content_path)
 
         u32 canonical = rc & 0x3fffff;
         bool es_prepared = false;
+        /* OpenDataStorageByPath opened the storage but it holds no RomFS this
+         * way: for a patch program the console keeps the data in the merge over
+         * its base and answers 0x1559 (IoError). The program index storage is
+         * tried below instead of four more identical attempts. */
+        if (canonical == 0x1559)
+            break;
         /* The console never had to hand out this title key before; ask ES once.
          * When ES declines, the next attempt would repeat this exact request
          * and fail identically, so the layer is given up on here instead of
          * four more times. */
         if (canonical == 0x7d802 || canonical == 0x320002) {
-            if (!oz_es_prepare(layer->storage, &layer->content))
+            if (!prepare_key(layer))
                 return rc;
             es_prepared = true;
         }
@@ -836,6 +998,21 @@ static Result mount_romfs(const OzLayer *layer, const char *content_path)
             oz_unmount_romfs();
             svcSleepThread(200000000ULL);
         }
+    }
+
+    /* The console's merged RomFS for this program: fsp-srv's program index
+     * storage (cmd 205), the route KaiDump uses. An update's program NCA has no
+     * RomFS OpenDataStorageByPath can read, but the console hands the merged
+     * one (the 41,062-file BOTW tree) to the running application. */
+    if ((rc & 0x3fffff) == 0x1559) {
+        Result index_rc = oz_mount_program_romfs(layer->content.index);
+        if (R_SUCCEEDED(index_rc)) {
+            dump_log("%s: RomFS read from the program index %u storage "
+                     "(merged with its update)\n", layer->path, layer->content.index);
+            return 0;
+        }
+        dump_log("%s: the program index %u storage gave no RomFS either: %08x\n",
+                 layer->path, layer->content.index, (unsigned)index_rc);
     }
     return rc;
 }
@@ -859,7 +1036,7 @@ static Result mount_code(const OzLayer *layer, const char *content_path, u64 pro
          * from ES is final, though: the same loader root would be handed a
          * content it just declined to license. */
         if (canonical == 0x7d802 || canonical == 0x320002) {
-            if (!oz_es_prepare(layer->storage, &layer->content))
+            if (!prepare_key(layer))
                 return rc;
             es_prepared = true;
         }
@@ -877,10 +1054,43 @@ static Result mount_code(const OzLayer *layer, const char *content_path, u64 pro
     return rc;
 }
 
+/* A data patch (an add-on's own patch) is opened the way the console opens it:
+ * register the patch path next to the add-on it patches with the lr add-on
+ * content resolver, then ask the filesystem for the patched data storage
+ * (fs 202). What comes back is the merged tree the game sees — the patch over
+ * its add-on — which is the only view of that content the console offers. */
+static Result mount_layer_romfs(const OzLayer *layer, const char *content_path)
+{
+    if (!layer->has_original)
+        return mount_romfs(layer, content_path);
+
+    char patch_path[FS_MAX_PATH];
+    char addon_path[FS_MAX_PATH];
+    Result rc = oz_content_path(layer->storage, &layer->content.id, patch_path,
+                                sizeof(patch_path));
+    if (R_FAILED(rc)) {
+        oz_log_result("Resolve the patch content path", rc);
+        return rc;
+    }
+    rc = oz_content_path(layer->original_storage, &layer->original.id, addon_path,
+                         sizeof(addon_path));
+    if (R_FAILED(rc)) {
+        oz_log_result("Resolve the add-on content path", rc);
+        return rc;
+    }
+
+    u64 owner = 0xF000000000000000ull | (armGetSystemTick() & 0x00FFFFFFFFFFFFFFull);
+    dump_log("%s: registering the patch next to add-on %016" PRIx64 " and asking fs 202\n",
+             layer->path, layer->original_id);
+    rc = oz_mount_patched_romfs(layer->original_id, dump_title, owner, patch_path,
+                                layer->attributes, addon_path, layer->original.attributes);
+    return rc;
+}
+
 /* Returns 0 for a complete layer, 1 for an ExeFS-only one (a code-only update,
  * which the NUP packer accepts because nup_to_nsp merges the base RomFS), and
  * -1 when nothing usable was written. */
-static int dump_layer(OzLayer *layer, const char *root)
+static int dump_layer(OzLayer *layer, const char *root, OzFormat format)
 {
     char directory[FS_MAX_PATH];
     if (snprintf(directory, sizeof(directory), "%s/%s", root, layer->path) >= (int)sizeof(directory)) {
@@ -925,13 +1135,24 @@ static int dump_layer(OzLayer *layer, const char *root)
                 oz_log_result("Mount ExeFS", rc);
                 dump_log("%s: ExeFS could not be mounted\n", layer->path);
             } else {
-                snprintf(destination, sizeof(destination), "%s/exefs.tar", directory);
-                dump_log("Packing ExeFS -> %s.part000000\n", destination);
-                ui_begin(stage_text, directory, now);
-                present();
-                if (archive_tree("code:/", destination, report_progress)) {
-                    oz_unmount_exefs();
-                    return -1;
+                if (format == OzFormatFolder) {
+                    snprintf(destination, sizeof(destination), "%s/exefs", directory);
+                    dump_log("Extracting ExeFS -> %s\n", destination);
+                    ui_begin(stage_text, destination, now);
+                    present();
+                    if (extract_tree("code:/", destination, report_progress)) {
+                        oz_unmount_exefs();
+                        return -1;
+                    }
+                } else {
+                    snprintf(destination, sizeof(destination), "%s/exefs.tar", directory);
+                    dump_log("Packing ExeFS -> %s\n", destination);
+                    ui_begin(stage_text, directory, now);
+                    present();
+                    if (archive_tree("code:/", destination, report_progress)) {
+                        oz_unmount_exefs();
+                        return -1;
+                    }
                 }
                 oz_unmount_exefs();
                 exefs_done = true;
@@ -942,7 +1163,7 @@ static int dump_layer(OzLayer *layer, const char *root)
     snprintf(stage_text, sizeof(stage_text), "%02u/%02u %.88s romfs",
              layer_position, layer_total, layer->name);
     now = armTicksToNs(armGetSystemTick());
-    rc = mount_romfs(layer, content_path);
+    rc = mount_layer_romfs(layer, content_path);
     if (R_FAILED(rc)) {
         oz_log_result("Mount RomFS", rc);
         layer->romfs_missing = true;
@@ -952,13 +1173,24 @@ static int dump_layer(OzLayer *layer, const char *root)
                      ? "the base needs one, so this layer is skipped"
                      : "the ExeFS alone is still usable, NSP Box merges the base RomFS");
     } else {
-        snprintf(destination, sizeof(destination), "%s/romfs.tar", directory);
-        dump_log("Packing RomFS -> %s.part000000\n", destination);
-        ui_begin(stage_text, directory, now);
-        present();
-        if (archive_tree("game:/", destination, report_progress)) {
-            oz_unmount_romfs();
-            return -1;
+        if (format == OzFormatFolder) {
+            snprintf(destination, sizeof(destination), "%s/romfs", directory);
+            dump_log("Extracting RomFS -> %s\n", destination);
+            ui_begin(stage_text, destination, now);
+            present();
+            if (extract_tree("game:/", destination, report_progress)) {
+                oz_unmount_romfs();
+                return -1;
+            }
+        } else {
+            snprintf(destination, sizeof(destination), "%s/romfs.tar", directory);
+            dump_log("Packing RomFS -> %s\n", destination);
+            ui_begin(stage_text, directory, now);
+            present();
+            if (archive_tree("game:/", destination, report_progress)) {
+                oz_unmount_romfs();
+                return -1;
+            }
         }
         oz_unmount_romfs();
     }
@@ -970,6 +1202,335 @@ static int dump_layer(OzLayer *layer, const char *root)
     if (layer->romfs_required && layer->romfs_missing)
         return -1;
     return layer->romfs_missing ? 1 : 0;
+}
+
+/* ------------------------------------------------------------------------- *
+ * NUP output: one file holding the game package and its add-ons
+ * ------------------------------------------------------------------------- */
+
+/* A NUP package can take its ExeFS and its RomFS from two different layers:
+ * on a Switch 2 Edition the game package is the Switch 2 program (0400...) but
+ * its RomFS is the Switch 1 merged tree the console hands out (the "flattened"
+ * layout Nintendo's own S2 Edition nup uses). */
+typedef struct {
+    OzLayer *exefs;
+    OzLayer *romfs;
+} OzNupLayers;
+
+static Result nup_mount_source(void *user, char *exefs, size_t exefs_size, char *romfs,
+                               size_t romfs_size)
+{
+    OzNupLayers *parts = user;
+    exefs[0] = 0;
+    romfs[0] = 0;
+
+    if (parts->exefs && parts->exefs->program) {
+        char content_path[FS_MAX_PATH];
+        Result rc = oz_content_path(parts->exefs->storage, &parts->exefs->content.id,
+                                    content_path, sizeof(content_path));
+        if (R_FAILED(rc)) {
+            oz_log_result("NUP ExeFS path", rc);
+            return rc;
+        }
+        if (!parts->exefs->program_id)
+            (void)oz_program_id(content_path, parts->exefs->attributes,
+                                &parts->exefs->program_id);
+        rc = mount_code(parts->exefs, content_path, parts->exefs->program_id);
+        if (R_FAILED(rc)) {
+            oz_log_result("NUP ExeFS", rc);
+            return rc;
+        }
+        snprintf(exefs, exefs_size, "code:/");
+    }
+
+    if (parts->romfs) {
+        char content_path[FS_MAX_PATH];
+        Result rc = oz_content_path(parts->romfs->storage, &parts->romfs->content.id,
+                                    content_path, sizeof(content_path));
+        if (R_FAILED(rc)) {
+            oz_log_result("NUP RomFS path", rc);
+            if (exefs[0])
+                oz_unmount_exefs();
+            return rc;
+        }
+        rc = mount_layer_romfs(parts->romfs, content_path);
+        if (R_SUCCEEDED(rc)) {
+            snprintf(romfs, romfs_size, "game:/");
+        } else {
+            oz_log_result("NUP RomFS", rc);
+            if (!parts->romfs->program || parts->romfs->romfs_required) {
+                if (exefs[0])
+                    oz_unmount_exefs();
+                return rc;
+            }
+        }
+    }
+    if (!exefs[0] && !romfs[0])
+        return MAKERESULT(Module_Libnx, LibnxError_NotFound);
+    return 0;
+}
+
+static void nup_unmount_source(void *user)
+{
+    (void)user;
+    oz_unmount_exefs();
+    oz_unmount_romfs();
+}
+
+static int count_slashes(const char *path)
+{
+    int n = 0;
+    for (const char *c = path; *c; ++c)
+        if (*c == '/')
+            ++n;
+    return n;
+}
+
+/* The program whose NPDM id is the title itself: the newest update's Switch 1
+ * program wins over the base, and a Switch 2 Edition's separate Switch 2
+ * program (0400...) never matches. */
+static OzLayer *nup_game_layer(OzPlan *plan, u64 title)
+{
+    OzLayer *best = NULL;
+    for (int i = 0; i < plan->count; ++i) {
+        OzLayer *layer = &plan->layers[i];
+        if (!layer->program || layer->group > OZ_GROUP_UPDATES)
+            continue;
+        if (!layer->program_id) {
+            char content_path[FS_MAX_PATH];
+            if (R_FAILED(oz_content_path(layer->storage, &layer->content.id, content_path,
+                                         sizeof(content_path))) ||
+                R_FAILED(oz_program_id(content_path, layer->attributes, &layer->program_id)))
+                continue;
+        }
+        if (layer->program_id != title)
+            continue;
+        if (!best || layer->version >= best->version)
+            best = layer;
+    }
+    return best;
+}
+
+/*
+ * The Switch 2 program of a Switch 2 Edition: an update layer whose NPDM id
+ * starts with 0x04 (04007EF00011E001 and the like). A Switch 1 title has none,
+ * and neither does a plain Switch 1 update, so this is what tells the two apart.
+ */
+static OzLayer *nup_s2_program(OzPlan *plan, u64 title)
+{
+    OzLayer *s2 = NULL;
+    for (int i = 0; i < plan->count; ++i) {
+        OzLayer *layer = &plan->layers[i];
+        if (!layer->program || layer->group > OZ_GROUP_UPDATES)
+            continue;
+        if (!layer->program_id) {
+            char content_path[FS_MAX_PATH];
+            if (R_FAILED(oz_content_path(layer->storage, &layer->content.id, content_path,
+                                         sizeof(content_path))) ||
+                R_FAILED(oz_program_id(content_path, layer->attributes, &layer->program_id)))
+                continue;
+        }
+        if (layer->program_id == title)
+            continue;
+        if ((layer->program_id >> 56) == 0x04)
+            s2 = layer;
+    }
+    return s2;
+}
+
+/* The add-on patch that belongs to an add-on: Nintendo numbers those patch
+ * records as add-on id + 0x800 (01007ef00011f003 -> 01007ef00011f803), and the
+ * layer the dumper makes for it is the merged view of the two (fs 202). */
+static OzLayer *nup_patched_addon_layer(OzPlan *plan, u64 addon_id)
+{
+    for (int i = 0; i < plan->count; ++i) {
+        OzLayer *layer = &plan->layers[i];
+        if (layer->group != OZ_GROUP_DATA_PATCHES || count_slashes(layer->path) != 2)
+            continue;
+        u64 id = 0;
+        unsigned version = 0;
+        if (sscanf(layer->path, "dlc/%16" SCNx64 "/%u", &id, &version) != 2)
+            continue;
+        if (id == (addon_id | 0x800))
+            return layer;
+    }
+    return NULL;
+}
+
+/*
+ * The package list of a NUP: one game package (kind 0) and one per add-on
+ * (kind 2). An add-on patch has no NUP package kind SeedSwap knows, so it
+ * stays out of the container.
+ *
+ * A Switch 2 Edition is exported as its Switch 2 title: whenever the update
+ * carries a 04-prefixed program (or an add-on is 04-prefixed), the game
+ * package is that 04 id, with the Switch 2 ExeFS and the Switch 1 merged RomFS
+ * flattened under it — exactly how Nintendo's own S2 Edition nup is laid out.
+ */
+static int nup_build_inputs(OzPlan *plan, u64 title, OzNupInput *inputs,
+                            OzNupLayers *parts, int max)
+{
+    int count = 0;
+
+    OzLayer *game = nup_game_layer(plan, title);
+    OzLayer *s2 = nup_s2_program(plan, title);
+    if (count < max && (s2 || game)) {
+        OzNupInput *input = &inputs[count];
+        memset(input, 0, sizeof(*input));
+        if (s2) {
+            input->title_id = s2->program_id;
+            input->version = s2->version;
+            parts[count].exefs = s2;
+            parts[count].romfs = game;   /* the Switch 1 merged RomFS */
+            dump_log("NUP: Switch 2 Edition -> game package %016" PRIx64
+                     " v%u (S2 exefs + S1 merged romfs)\n",
+                     s2->program_id, s2->version);
+        } else {
+            input->title_id = title;
+            input->version = game->version;
+            parts[count].exefs = game;
+            parts[count].romfs = game;
+        }
+        input->kind = OzNupKindBase;
+        input->user = &parts[count];
+        ++count;
+    } else {
+        dump_log("NUP: no layer matches program id %016" PRIx64 "; no game package\n", title);
+    }
+
+    for (int i = 0; i < plan->count && count < max; ++i) {
+        OzLayer *layer = &plan->layers[i];
+        if (layer->group != OZ_GROUP_DLC || count_slashes(layer->path) != 2)
+            continue;
+        u64 id = 0;
+        unsigned version = 0;
+        if (sscanf(layer->path, "dlc/%16" SCNx64 "/%u", &id, &version) != 2)
+            continue;
+        OzNupInput *input = &inputs[count];
+        memset(input, 0, sizeof(*input));
+        input->title_id = id;
+        input->version = version;
+        input->kind = OzNupKindAddon;
+        parts[count].exefs = layer->program ? layer : NULL;
+        /* An add-on that has an add-on patch is packed as the patched (merged)
+         * view the console hands out: that is where the Switch 2 Edition
+         * upgrade pack's System/AoCUpgradeVersion.txt (17) and its new files
+         * live. The plain add-on still says 13, and the game answers 2162-0102
+         * for it. */
+        parts[count].romfs = nup_patched_addon_layer(plan, id);
+        if (parts[count].romfs) {
+            dump_log("NUP: add-on %016" PRIx64 " packed from its patch layer %s\n", id,
+                     parts[count].romfs->path);
+        } else {
+            parts[count].romfs = layer;
+        }
+        input->user = &parts[count];
+        ++count;
+    }
+    return count;
+}
+
+/*
+ * "<sanitised title> [<id>].nup", the way KaiDump names its dumps. The id is
+ * the package the game is exported as: the 04 Switch 2 program for a Switch 2
+ * Edition, the application id otherwise.
+ */
+static void nup_file_name(const char *name, u64 id, char *out, size_t size)
+{
+    char safe[200];
+    size_t at = 0;
+    const char *p = name && name[0] ? name : "Title";
+    while (*p && at + 5 < sizeof(safe)) {
+        unsigned char c = (unsigned char)*p;
+        if (c < 0x80) {
+            if (c < 0x20 || c == 0x7f || strchr("<>:\"/\\|?*", (char)c))
+                safe[at++] = '_';
+            else
+                safe[at++] = (char)c;
+            ++p;
+        } else {
+            /* Keep a UTF-8 sequence whole. */
+            size_t length = c >= 0xf0 ? 4 : c >= 0xe0 ? 3 : c >= 0xc0 ? 2 : 1;
+            while (length-- && *p)
+                safe[at++] = *p++;
+        }
+    }
+    while (at && (safe[at - 1] == ' ' || safe[at - 1] == '.'))
+        --at;
+    safe[at] = 0;
+    if (!safe[0])
+        snprintf(safe, sizeof(safe), "Title");
+    snprintf(out, size, "%s [%016" PRIX64 "].nup", safe, id);
+}
+
+static int dump_nup(u64 title, const char *file_name, const char *root,
+                    OzNupInput *inputs, int count)
+{
+    static void *metas[64];
+    if (count <= 0) {
+        dump_log("NUP: nothing to pack\n");
+        return -1;
+    }
+
+    memset(metas, 0, sizeof(metas));
+    for (int i = 0; i < count; ++i) {
+        if (inputs[i].kind != OzNupKindBase)
+            continue;
+        size_t size = 0;
+        /* The control data is the application's, not the 04 program's: the
+         * records are filed under the Switch 1 application id. */
+        if (R_SUCCEEDED(oz_nup_app_meta(title, &metas[i], &size))) {
+            inputs[i].meta = metas[i];
+            inputs[i].meta_size = size;
+        } else {
+            dump_log("NUP: no control data for %016" PRIx64 "; the package has no NACP\n",
+                     title);
+        }
+    }
+
+    char path[FS_MAX_PATH];
+    if (snprintf(path, sizeof(path), "%s/%s", root, file_name) >= (int)sizeof(path)) {
+        dump_log("NUP path is too long\n");
+        return -1;
+    }
+
+    ui_begin(t("packing NUP", "正在打包 NUP"), path, armTicksToNs(armGetSystemTick()));
+    present();
+    u64 total = 0;
+    Result rc = oz_nup_write(path, inputs, count, nup_mount_source, nup_unmount_source,
+                             NULL, report_progress, &total);
+    for (int i = 0; i < count; ++i)
+        free(metas[i]);
+    if (R_FAILED(rc)) {
+        oz_log_result("Write NUP", rc);
+        return -1;
+    }
+    dump_log("NUP written: %s (%" PRIu64 " bytes, %d package(s))\n", path, total, count);
+    return 0;
+}
+
+static bool confirm_exports(const char *const *lines, int count)
+{
+    int quiet = count;
+    if (quiet > EXPORT_ID_ROWS)
+        quiet = EXPORT_ID_ROWS;
+    while (appletMainLoop()) {
+        ui_ids(lines, quiet);
+        present();
+        for (;;) {
+            if (!appletMainLoop())
+                return false;
+            padUpdate(&pad);
+            u64 buttons = padGetButtonsDown(&pad);
+            UiAction touch = poll_touch();
+            if ((buttons & HidNpadButton_B) || touch == UiBack)
+                return false;
+            if ((buttons & (HidNpadButton_A | HidNpadButton_Plus)) || touch == UiStart)
+                return true;
+            svcSleepThread(16000000);
+        }
+    }
+    return false;
 }
 
 static void collect_titles(OzTitle *titles, int *count)
@@ -1065,6 +1626,7 @@ static int run_dump(void)
         goto done;
     }
     const OzTitle *title = &titles[selected];
+    dump_title = title->id;
 
     OzScope scope = { true, true, true, true };
     if (!select_scope(title, &protection, &scope)) {
@@ -1077,6 +1639,12 @@ static int run_dump(void)
         goto done;
     }
 
+    OzFormat format = OzFormatNup;
+    if (!select_format(&format)) {
+        status = 0;
+        goto done;
+    }
+
     if (!sd_ready) {
         dump_log("Could not mount the SD card.\n");
         goto done;
@@ -1085,10 +1653,12 @@ static int run_dump(void)
         goto done;
     log_open = true;
 
-    dump_log("\n=== OunceCake layer dump: title=%016" PRIx64 " ===\n"
+    dump_log("\n=== OunceCake layer dump: title=%016" PRIx64 " format=%s ===\n"
              "scope: base=%d updates=%d dlc=%d dlc-updates=%d\n"
-             "Read-only mounts; SD output; uncompressed TAR; 2 GiB parts; 1 MiB I/O.\n",
-             title->id, scope.base, scope.updates, scope.dlc, scope.data_patches);
+             "Read-only mounts; SD output; 1 MiB I/O.\n",
+             title->id,
+             format == OzFormatNup ? "nup" : format == OzFormatFolder ? "folder" : "tar",
+             scope.base, scope.updates, scope.dlc, scope.data_patches);
 
     ui_header(t("planning what to dump...", "正在规划导出内容..."));
     present();
@@ -1099,6 +1669,30 @@ static int run_dump(void)
     layer_total = (unsigned)plan.count;
     layer_position = 0;
     layer_skipped = 0;
+
+    /* The ids the export will carry, shown before anything is written. For a
+     * Switch 2 Edition the game package is the 04-prefixed Switch 2 program,
+     * which is not something to discover after a 20-minute dump. */
+    static OzNupInput nup_inputs[64];
+    static OzNupLayers nup_parts[64];
+    int nup_count = nup_build_inputs(&plan, title->id, nup_inputs, nup_parts, 64);
+    {
+        char lines[EXPORT_ID_ROWS][96];
+        const char *pointers[EXPORT_ID_ROWS];
+        int line_count = 0;
+        for (int i = 0; i < nup_count && line_count < EXPORT_ID_ROWS; ++i) {
+            snprintf(lines[line_count], sizeof(lines[line_count]), "%s  %016" PRIx64 "   v%" PRIu32,
+                     nup_inputs[i].kind == OzNupKindBase ? "BASE" : "DLC ",
+                     nup_inputs[i].title_id, nup_inputs[i].version);
+            pointers[line_count] = lines[line_count];
+            dump_log("Export id: %s\n", lines[line_count]);
+            ++line_count;
+        }
+        if (!confirm_exports(pointers, line_count)) {
+            status = 0;
+            goto done;
+        }
+    }
 
     if (ensure_directory(OUTPUT_ROOT))
         goto done;
@@ -1125,12 +1719,37 @@ static int run_dump(void)
     unsigned dumped = 0;
     bool group_seen[OZ_GROUP_COUNT] = { false };
     bool group_failed[OZ_GROUP_COUNT] = { false };
-    for (int i = 0; i < plan.count; ++i) {
+    if (format == OzFormatNup) {
+        /* The name carries the id the packages use: the 04 Switch 2 program
+         * for a Switch 2 Edition, the application id otherwise. */
+        u64 package_id = title->id;
+        for (int i = 0; i < nup_count; ++i)
+            if (nup_inputs[i].kind == OzNupKindBase) {
+                package_id = nup_inputs[i].title_id;
+                break;
+            }
+        char nup_name[260];
+        nup_file_name(title->name, package_id, nup_name, sizeof(nup_name));
+        dump_log("NUP file name: %s\n", nup_name);
+        if (dump_nup(title->id, nup_name, title_dir, nup_inputs, nup_count) == 0) {
+            dumped = 1;
+            for (int i = 0; i < plan.count; ++i)
+                if (plan.layers[i].group < OZ_GROUP_COUNT)
+                    group_seen[plan.layers[i].group] = true;
+            if (manifest)
+                fprintf(manifest, "ok   nup %s\n", nup_name);
+        } else {
+            ++layer_skipped;
+            if (manifest)
+                fprintf(manifest, "skip nup\n");
+        }
+    }
+    for (int i = 0; i < plan.count && format != OzFormatNup; ++i) {
         OzLayer *layer = &plan.layers[i];
         layer_position = (unsigned)i + 1;
         if (layer->group < OZ_GROUP_COUNT)
             group_seen[layer->group] = true;
-        int layer_status = dump_layer(layer, title_dir);
+        int layer_status = dump_layer(layer, title_dir, format);
         if (layer_status < 0 && layer->group < OZ_GROUP_COUNT)
             group_failed[layer->group] = true;
         if (layer_status >= 0) {

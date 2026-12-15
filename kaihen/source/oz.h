@@ -39,6 +39,9 @@ typedef struct {
     NcmContentId id;
     u8 content_type;
     u8 attributes;
+    /* NcmContentInfo.id_offset: the "program index" fsp-srv's
+     * OpenDataStorageWithProgramIndex (cmd 205) takes. 0 is the Switch 1
+     * program of a Switch 2 Edition, 1 its Switch 2 program. */
     u8 index;
 } OzContent;
 
@@ -90,6 +93,14 @@ typedef struct {
     bool romfs_missing;  /* set when the RomFS could not be dumped */
     u64 program_id; /* NPDM application id, 0 when it could not be read */
     OzContent content;
+    /* An add-on patch (DataPatch) has no title key of its own: its rights id
+     * carries the original-content mark and the console lends it the key of the
+     * add-on it patches (01007ef00011f803 -> 01007ef00011f003). Kept here so a
+     * refused mount can ask ES for that content instead. */
+    bool has_original;
+    u8 original_storage;
+    OzContent original;
+    u64 original_id; /* the add-on's title id, the DataId fs 202 takes */
 } OzLayer;
 
 typedef struct {
@@ -107,6 +118,38 @@ typedef struct {
 Result oz_nacp_open(void);
 void oz_nacp_close(void);
 Result oz_nacp_name(u64 title_id, char *out, size_t size);
+/* The console's control data for `title_id`: fills `nacp` (0x4000) and up to
+ * `icon_cap` bytes of the title's JPEG icon (*icon_size, 0 when it has none).
+ * ns answers 0x5010 for card titles (KaiDump's log shows the same), so the
+ * control NCA is read directly when the application manager refuses. */
+Result oz_control_read(u64 title_id, NacpStruct *nacp, void *icon, size_t icon_cap,
+                       size_t *icon_size);
+
+/* Every control file a title carries: the 0x4000 NACP plus each icon the
+ * control NCA holds, under the language name from its file name. */
+#define OZ_MAX_CONTROL_ICONS 24
+typedef struct {
+    char language[40];
+    uint8_t *data;
+    size_t size;
+} OzControlIcon;
+
+typedef struct {
+    NacpStruct nacp;
+    OzControlIcon icons[OZ_MAX_CONTROL_ICONS];
+    int icon_count;
+} OzControl;
+
+Result oz_control_load(u64 title_id, OzControl *out);
+void oz_control_free(OzControl *control);
+/* The package meta TLVs of `title_id` (NACP, icon, display version, title
+ * name, publisher, localized titles/icons), for a NUP package. */
+Result oz_nup_app_meta(u64 title_id, void **out_meta, size_t *out_size);
+/* Writes the console's own control data for `title_id` into `dir`, as
+ * "<dir>/<title id>.nacp" (0x4000 ApplicationControlProperty) plus
+ * "<dir>/<title id>.jpg" (0x20000 icon) when the title carries one. A .nup
+ * built from an export can carry this instead of a synthesised NACP. */
+Result oz_nacp_save(u64 title_id, const char *dir);
 
 /* oz_ncm.c */
 Result oz_ncm_open(void);
@@ -118,6 +161,10 @@ const char *oz_storage_name(u8 storage);
 bool oz_record_matches(u64 title, const OzRecord *record);
 Result oz_list_records(u8 storage, u8 meta_type, OzRecord **out, int *count);
 Result oz_list_contents(u8 storage, const OzRecord *record, OzContent *out, int max, int *count);
+/* The record's Control content: the NCA that carries control.nacp and the
+ * icons. oz_list_contents skips it on purpose (it is not a filesystem the
+ * dumper walks), so the control-data export asks for it directly. */
+Result oz_control_content(u8 storage, const OzRecord *record, OzContent *out);
 Result oz_content_storage_service(u8 storage, Service **out);
 Result oz_content_path(u8 storage, const NcmContentId *id, char *path, size_t size);
 Result oz_program_id(const char *content_path, u8 attributes, u64 *out);
@@ -133,10 +180,34 @@ Result oz_content_encryption(u8 storage, const OzContent *content, OzEncryption 
  * terminal for that layer, because the retry would send the identical request
  * to a service that already refused it. */
 bool oz_es_prepare(u8 storage, const OzContent *content);
+/* True when the content's rights id carries the "original-content mount" mark
+ * (bit 52 of its second half). Such a content has no title key of its own; the
+ * console takes the key from the content it patches, so oz_es_prepare() cannot
+ * help and the caller has to ask for that content's license instead. */
+bool oz_es_original_required(u8 storage, const OzContent *content);
 
 /* oz_mount.c */
 Result oz_mount_romfs(const char *content_path, u8 attributes, u8 content_type);
+/* Same, with the filesystem type supplied directly: fs takes 1 for a program
+ * NCA, 6 for a data NCA and 3 for a control NCA (engine/mounts.cjs). */
+Result oz_mount_romfs_typed(const char *content_path, u8 attributes, u32 fs_type);
 Result oz_mount_exefs(u8 storage, u64 program_id, const char *content_path, u8 attributes);
+/* A data patch (an add-on's own patch) cannot be opened with
+ * OpenDataStorageByPath: it has no title key of its own. The console opens it
+ * the way a game does, by registering the patch path next to the add-on it
+ * patches with the lr add-on content resolver and then asking the filesystem
+ * for the patched data storage (fs 202). engine/dlc.cjs does the same, and the
+ * paths the console had registered for that data id are put back afterwards. */
+Result oz_mount_patched_romfs(u64 data_id, u64 application_id, u64 owner,
+                              const char *patch_path, u8 patch_attributes,
+                              const char *addon_path, u8 addon_attributes);
+/* The console's own RomFS for a program index: what the running game sees, with
+ * the installed update merged over the base. OpenDataStorageByPath answers
+ * 0x1559 (IoError) for a patch program whose data only exists in that merge
+ * (BOTW's Switch 1 program in the 01007EF00011E800 update is one), while
+ * fsp-srv's OpenDataStorageWithProgramIndex (cmd 205) returns it. KaiDump reads
+ * titles this way. */
+Result oz_mount_program_romfs(u8 program_index);
 void oz_unmount_romfs(void);
 void oz_unmount_exefs(void);
 

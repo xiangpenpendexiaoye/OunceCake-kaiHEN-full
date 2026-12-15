@@ -117,12 +117,17 @@ class PartsReader(io.RawIOBase):
 
 
 def part_files(directory: Path, stem: str) -> list[Path]:
-    """Ordered ``.partNNNNNN`` slices for one layer member, if it exists."""
+    """The slices for one layer member: ``.partNNNNNN`` slices, or the single
+    ``<stem>.tar`` the newer dumper writes (no splitting any more)."""
     found = []
     for entry in directory.iterdir():
         match = PART_RE.match(entry.name)
         if match and entry.is_file() and match.group(1) == stem:
             found.append(entry)
+    if not found:
+        single = directory / f"{stem}.tar"
+        if single.is_file():
+            found.append(single)
     found.sort(key=lambda p: p.name)
     return found
 

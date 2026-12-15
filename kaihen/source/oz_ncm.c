@@ -53,8 +53,11 @@ u8 oz_storage_count(void)
 
 /*
  * A base application and its updates share one title id; add-on content and
- * its own patches live in the same 0x1000-aligned block, which is how the
- * parent tool's "owner application id" check narrows its list.
+ * its own patches live in the block right after it, the NACP's
+ * AddOnContentBaseId: 01007EF00011E000 -> 01007EF00011F00N. ("The same
+ * 0x1000-aligned block" was wrong: the add-on block is +0x1000, so comparing
+ * only the application's own block found no add-on at all, the DLC row came up
+ * empty and no dlc/<id>/ layer was ever planned.)
  *
  * Switch 2 Edition updates can carry a different high byte (01 -> 04), which
  * is what isInstalledUpdate/programMatchesApplication handle from a live
@@ -64,11 +67,17 @@ u8 oz_storage_count(void)
 bool oz_record_matches(u64 title, const OzRecord *record)
 {
     const u64 body = 0x0000FFFFFFFFF000ULL;
+    const u64 block = title & body;
     if (record->meta_type == NcmContentMetaType_Application)
         return record->id == title;
     if (record->meta_type == NcmContentMetaType_Patch)
-        return record->id == title || (record->id & body) == (title & body);
-    return record->id != title && (record->id & body) == (title & body);
+        return record->id == title || (record->id & body) == block;
+    /* Add-on content and its data patches: the block right after the
+     * application, its NACP's AddOnContentBaseId (01007EF00011E000 ->
+     * 01007EF00011F00N). Asking for an add-on's own id works too, its block is
+     * then the title's block. */
+    const u64 owner = record->id & body;
+    return owner == block || owner == block + 0x1000;
 }
 
 Result oz_ncm_open(void)
@@ -223,7 +232,7 @@ Result oz_list_contents(u8 storage, const OzRecord *record, OzContent *out, int 
             out[*count].id = info[i].content_id;
             out[*count].content_type = info[i].content_type;
             out[*count].attributes = (u8)(info[i].attr & 0xf);
-            out[*count].index = (u8)*count;
+            out[*count].index = info[i].id_offset;
             (*count)++;
         }
 
@@ -232,6 +241,49 @@ Result oz_list_contents(u8 storage, const OzRecord *record, OzContent *out, int 
         at += listed;
     }
     return 0;
+}
+
+/*
+ * The Control content of a record: the NCA that holds control.nacp and the
+ * per-language icons. oz_list_contents drops it, because a dumper walks
+ * filesystems and this one is only ever read file by file, so the control-data
+ * export looks it up here.
+ */
+Result oz_control_content(u8 storage, const OzRecord *record, OzContent *out)
+{
+    if (!record || !out)
+        return MAKERESULT(Module_Libnx, LibnxError_BadInput);
+
+    Result rc = database(storage);
+    if (R_FAILED(rc))
+        return rc;
+
+    int slot = oz_storage_slot(storage);
+    for (s32 at = 0;;) {
+        NcmContentInfo info[16];
+        s32 listed = 0;
+        rc = ncmContentMetaDatabaseListContentInfo(&databases[slot], &listed, info, 16,
+                                                   &record->key, at);
+        if (R_FAILED(rc))
+            return rc;
+        if (listed < 0 || listed > 16)
+            return MAKERESULT(Module_Libnx, LibnxError_ShouldNotHappen);
+
+        for (s32 i = 0; i < listed; ++i) {
+            if (info[i].content_type != NcmContentType_Control)
+                continue;
+            out->id = info[i].content_id;
+            out->content_type = info[i].content_type;
+            out->attributes = (u8)(info[i].attr & 0xf);
+            out->index = 0;
+            return 0;
+        }
+
+        if (listed < 16)
+            break;
+        at += listed;
+    }
+    return MAKERESULT(Module_Libnx, LibnxError_BadInput);
 }
 
 Result oz_content_storage_service(u8 storage, Service **out)

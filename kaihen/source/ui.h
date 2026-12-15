@@ -1,6 +1,7 @@
 #pragma once
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #define UI_WIDTH 1280
@@ -16,6 +17,8 @@ void ui_header(const char *status);
 void ui_card(uint64_t id, uint32_t version, int selected, int count);
 void ui_title(uint64_t id, uint32_t version, const char *name, const char *note,
               int selected, int count);
+/* The title's icon, a JPEG straight from its control data. NULL clears it. */
+void ui_icon(const void *jpeg, size_t size);
 /* The verdict line under a title: whether its content can be extracted, as far
  * as this console knows. `warn` paints it as a caveat. */
 void ui_facts(const char *verdict, int warn);
@@ -27,6 +30,12 @@ void ui_scope(const char *note, const bool *enabled, int count,
               const char *const *marks, const int *tone);
 void ui_scope_select(int row);
 int ui_scope_selected(void);
+/* Export format screen: 0 = NUP, 1 = TAR, 2 = folder. */
+void ui_format(int selected);
+void ui_format_select(int row);
+int ui_format_selected(void);
+/* The ids the export will carry, shown before the dump starts. */
+void ui_ids(const char *const *lines, int count);
 void ui_about(void);
 void ui_help(void);
 void ui_begin(const char *stage, const char *destination, uint64_t now_ns);
