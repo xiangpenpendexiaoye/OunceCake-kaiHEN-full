@@ -12,8 +12,8 @@
 #include <switch/crypto/sha256.h>
 
 /*
- * NUP v1 writer, adapted from KaiDump's nup.c (keep the direct-to-file path
- * only; the TAR and extracted modes have their own code paths in copy.c).
+ * NUP v1 writer (the direct-to-file path only; TAR and extracted output have
+ * their own code paths in copy.c).
  *
  * Layout (all little endian):
  *

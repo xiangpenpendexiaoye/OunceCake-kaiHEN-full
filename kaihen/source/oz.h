@@ -120,8 +120,8 @@ void oz_nacp_close(void);
 Result oz_nacp_name(u64 title_id, char *out, size_t size);
 /* The console's control data for `title_id`: fills `nacp` (0x4000) and up to
  * `icon_cap` bytes of the title's JPEG icon (*icon_size, 0 when it has none).
- * ns answers 0x5010 for card titles (KaiDump's log shows the same), so the
- * control NCA is read directly when the application manager refuses. */
+ * ns answers 0x5010 for card titles, so the control NCA is read directly when
+ * the application manager refuses. */
 Result oz_control_read(u64 title_id, NacpStruct *nacp, void *icon, size_t icon_cap,
                        size_t *icon_size);
 
@@ -141,10 +141,16 @@ typedef struct {
 } OzControl;
 
 Result oz_control_load(u64 title_id, OzControl *out);
+/* The control of one program of a title. A Switch 2 Edition ships a Control
+ * NCA per program and tells them apart by their id offset: 0 is the Switch 1
+ * program (also the only one a plain title has), 1 the Switch 2 program whose
+ * NACP is the "Nintendo Switch 2 Edition" one. */
+Result oz_control_load_program(u64 title_id, u8 id_offset, OzControl *out);
 void oz_control_free(OzControl *control);
 /* The package meta TLVs of `title_id` (NACP, icon, display version, title
- * name, publisher, localized titles/icons), for a NUP package. */
-Result oz_nup_app_meta(u64 title_id, void **out_meta, size_t *out_size);
+ * name, publisher, localized titles/icons), for a NUP package. `id_offset`
+ * picks the program whose control describes the package. */
+Result oz_nup_app_meta(u64 title_id, u8 id_offset, void **out_meta, size_t *out_size);
 /* Writes the console's own control data for `title_id` into `dir`, as
  * "<dir>/<title id>.nacp" (0x4000 ApplicationControlProperty) plus
  * "<dir>/<title id>.jpg" (0x20000 icon) when the title carries one. A .nup
@@ -163,11 +169,20 @@ Result oz_list_records(u8 storage, u8 meta_type, OzRecord **out, int *count);
 Result oz_list_contents(u8 storage, const OzRecord *record, OzContent *out, int max, int *count);
 /* The record's Control content: the NCA that carries control.nacp and the
  * icons. oz_list_contents skips it on purpose (it is not a filesystem the
- * dumper walks), so the control-data export asks for it directly. */
-Result oz_control_content(u8 storage, const OzRecord *record, OzContent *out);
+ * dumper walks), so the control-data export asks for it directly. A record
+ * can hold one Control per program (a Switch 2 Edition does): `id_offset`
+ * picks the one of that program, and a record without such a control falls
+ * back to the first one it has. */
+Result oz_control_content(u8 storage, const OzRecord *record, u8 id_offset, OzContent *out);
 Result oz_content_storage_service(u8 storage, Service **out);
 Result oz_content_path(u8 storage, const NcmContentId *id, char *path, size_t size);
 Result oz_program_id(const char *content_path, u8 attributes, u64 *out);
+/* The program id of a content: content storage already records it, which
+ * costs no filesystem session on the content itself (opening a program with
+ * fsGetProgramId leaves a code mount behind, and a run that did that for
+ * every content before its first RomFS mount was seen to stall there).
+ * fsGetProgramId stays the fallback. */
+Result oz_content_program_id(u8 storage, const OzContent *content, u64 *out);
 /* The rights id a content was installed under and its key generation (NCM
  * content storage cmd 20). Shared with oz_es.c: these are the bytes ES is asked
  * to prepare, and an all-zero rights id is what tells us no ticket is needed. */
@@ -205,8 +220,8 @@ Result oz_mount_patched_romfs(u64 data_id, u64 application_id, u64 owner,
  * the installed update merged over the base. OpenDataStorageByPath answers
  * 0x1559 (IoError) for a patch program whose data only exists in that merge
  * (BOTW's Switch 1 program in the 01007EF00011E800 update is one), while
- * fsp-srv's OpenDataStorageWithProgramIndex (cmd 205) returns it. KaiDump reads
- * titles this way. */
+ * fsp-srv's OpenDataStorageWithProgramIndex (cmd 205) returns it, which is
+ * also how the console's own filesystem reaches a title's merged RomFS. */
 Result oz_mount_program_romfs(u8 program_index);
 void oz_unmount_romfs(void);
 void oz_unmount_exefs(void);

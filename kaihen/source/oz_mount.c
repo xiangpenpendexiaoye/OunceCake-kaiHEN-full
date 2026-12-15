@@ -100,10 +100,10 @@ void oz_unmount_romfs(void)
  * update, for one) carries no RomFS that OpenDataStorageByPath can read — fs
  * answers 0x1559 (LibnxError_IoError) when the storage's RomFS header is read.
  * The console only hands that content's merged RomFS to the application as
- * fsp-srv's "program index" storage (cmd 205), which is the route KaiDump
- * takes (open the original fsp-srv session, SetCurrentProcess with the pid from
- * the kernel, then 205). That is why KaiDump's BOTW dump holds the 41,062-file
- * merged RomFS while the by-path dump only ever had the 39,678-file base.
+ * fsp-srv's "program index" storage (cmd 205): open the original fsp-srv
+ * session, SetCurrentProcess with the pid from the kernel, then 205. That is
+ * why this route holds the 41,062-file merged RomFS while the by-path dump
+ * only ever had the 39,678-file base.
  *
  * The session is kept open until the RomFS is unmounted: SetCurrentProcess is
  * per session, and the storage object fsp-srv returns is a subservice of it.

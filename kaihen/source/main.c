@@ -490,7 +490,7 @@ static bool content_readable(u8 storage, const OzContent *content)
     }
 
     u64 program_id = 0;
-    if (R_FAILED(oz_program_id(path, content->attributes, &program_id)))
+    if (R_FAILED(oz_content_program_id(storage, content, &program_id)))
         return false;
     if (R_FAILED(oz_mount_exefs(storage, program_id, path, content->attributes)))
         return false;
@@ -1001,9 +1001,10 @@ static Result mount_romfs(const OzLayer *layer, const char *content_path)
     }
 
     /* The console's merged RomFS for this program: fsp-srv's program index
-     * storage (cmd 205), the route KaiDump uses. An update's program NCA has no
-     * RomFS OpenDataStorageByPath can read, but the console hands the merged
-     * one (the 41,062-file BOTW tree) to the running application. */
+     * storage (cmd 205), the route the console's own filesystem takes to a
+     * title's merged tree. An update's program NCA has no RomFS that
+     * OpenDataStorageByPath can read, but the console hands the merged one
+     * (the 41,062-file BOTW tree) to the running application. */
     if ((rc & 0x3fffff) == 0x1559) {
         Result index_rc = oz_mount_program_romfs(layer->content.index);
         if (R_SUCCEEDED(index_rc)) {
@@ -1120,8 +1121,10 @@ static int dump_layer(OzLayer *layer, const char *root, OzFormat format)
      * no way to report that other than IoError. Mounting the RomFS first, as
      * this used to, threw away a perfectly good ExeFS whenever that happened. */
     if (layer->program) {
-        u64 program_id = 0;
-        rc = oz_program_id(content_path, layer->attributes, &program_id);
+        u64 program_id = layer->program_id;
+        rc = program_id ? 0
+                        : oz_content_program_id(layer->storage, &layer->content,
+                                                &program_id);
         if (R_FAILED(rc)) {
             oz_log_result("Identify program id", rc);
             dump_log("%s: program id is unavailable, ExeFS is skipped\n", layer->path);
@@ -1233,8 +1236,8 @@ static Result nup_mount_source(void *user, char *exefs, size_t exefs_size, char 
             return rc;
         }
         if (!parts->exefs->program_id)
-            (void)oz_program_id(content_path, parts->exefs->attributes,
-                                &parts->exefs->program_id);
+            (void)oz_content_program_id(parts->exefs->storage, &parts->exefs->content,
+                                        &parts->exefs->program_id);
         rc = mount_code(parts->exefs, content_path, parts->exefs->program_id);
         if (R_FAILED(rc)) {
             oz_log_result("NUP ExeFS", rc);
@@ -1296,16 +1299,13 @@ static OzLayer *nup_game_layer(OzPlan *plan, u64 title)
         OzLayer *layer = &plan->layers[i];
         if (!layer->program || layer->group > OZ_GROUP_UPDATES)
             continue;
-        if (!layer->program_id) {
-            char content_path[FS_MAX_PATH];
-            if (R_FAILED(oz_content_path(layer->storage, &layer->content.id, content_path,
-                                         sizeof(content_path))) ||
-                R_FAILED(oz_program_id(content_path, layer->attributes, &layer->program_id)))
-                continue;
-        }
+        if (!layer->program_id &&
+            R_FAILED(oz_content_program_id(layer->storage, &layer->content,
+                                           &layer->program_id)))
+            continue;
         if (layer->program_id != title)
             continue;
-        if (!best || layer->version >= best->version)
+        if (!best || layer->version > best->version)
             best = layer;
     }
     return best;
@@ -1315,6 +1315,9 @@ static OzLayer *nup_game_layer(OzPlan *plan, u64 title)
  * The Switch 2 program of a Switch 2 Edition: an update layer whose NPDM id
  * starts with 0x04 (04007EF00011E001 and the like). A Switch 1 title has none,
  * and neither does a plain Switch 1 update, so this is what tells the two apart.
+ * The newest version wins, exactly as it does for the Switch 1 program above —
+ * with two installed updates the game package must not pair one version's
+ * ExeFS with the other version's RomFS.
  */
 static OzLayer *nup_s2_program(OzPlan *plan, u64 title)
 {
@@ -1323,16 +1326,15 @@ static OzLayer *nup_s2_program(OzPlan *plan, u64 title)
         OzLayer *layer = &plan->layers[i];
         if (!layer->program || layer->group > OZ_GROUP_UPDATES)
             continue;
-        if (!layer->program_id) {
-            char content_path[FS_MAX_PATH];
-            if (R_FAILED(oz_content_path(layer->storage, &layer->content.id, content_path,
-                                         sizeof(content_path))) ||
-                R_FAILED(oz_program_id(content_path, layer->attributes, &layer->program_id)))
-                continue;
-        }
+        if (!layer->program_id &&
+            R_FAILED(oz_content_program_id(layer->storage, &layer->content,
+                                           &layer->program_id)))
+            continue;
         if (layer->program_id == title)
             continue;
-        if ((layer->program_id >> 56) == 0x04)
+        if ((layer->program_id >> 56) != 0x04)
+            continue;
+        if (!s2 || layer->version > s2->version)
             s2 = layer;
     }
     return s2;
@@ -1431,9 +1433,9 @@ static int nup_build_inputs(OzPlan *plan, u64 title, OzNupInput *inputs,
 }
 
 /*
- * "<sanitised title> [<id>].nup", the way KaiDump names its dumps. The id is
- * the package the game is exported as: the 04 Switch 2 program for a Switch 2
- * Edition, the application id otherwise.
+ * "<sanitised title> [<id>].nup": the id is the package the game is exported
+ * as — the 04 Switch 2 program for a Switch 2 Edition, the application id
+ * otherwise.
  */
 static void nup_file_name(const char *name, u64 id, char *out, size_t size)
 {
@@ -1477,9 +1479,14 @@ static int dump_nup(u64 title, const char *file_name, const char *root,
         if (inputs[i].kind != OzNupKindBase)
             continue;
         size_t size = 0;
-        /* The control data is the application's, not the 04 program's: the
-         * records are filed under the Switch 1 application id. */
-        if (R_SUCCEEDED(oz_nup_app_meta(title, &metas[i], &size))) {
+        /* The control data is filed under the application id (01007EF00011E000
+         * for a 04 program), but a Switch 2 Edition keeps a second Control NCA
+         * for its Switch 2 program (id offset 1) whose NACP names the
+         * "Nintendo Switch 2 Edition". The package asks for the control of the
+         * program it is actually built from. */
+        const OzNupLayers *parts = inputs[i].user;
+        u8 program = parts && parts->exefs ? parts->exefs->content.index : 0;
+        if (R_SUCCEEDED(oz_nup_app_meta(title, program, &metas[i], &size))) {
             inputs[i].meta = metas[i];
             inputs[i].meta_size = size;
         } else {
@@ -1645,6 +1652,19 @@ static int run_dump(void)
         goto done;
     }
 
+    /* A NUP add-on package is packed from the add-on's merged view (its patch
+     * applied over it, the way the console serves it). That view is a plan
+     * layer of its own, so the DLC update enters the plan even when its row was
+     * left unticked — nothing but a NUP reads it, and the per-layer formats
+     * keep the selection exactly as given. Without it an add-on such as the
+     * Breath of the Wild Switch 2 Edition upgrade pack comes out as the plain
+     * add-on again and the game answers 2162-0102. */
+    bool nup_addon_patch = false;
+    if (format == OzFormatNup && scope.dlc && !scope.data_patches) {
+        scope.data_patches = true;
+        nup_addon_patch = true;
+    }
+
     if (!sd_ready) {
         dump_log("Could not mount the SD card.\n");
         goto done;
@@ -1659,6 +1679,9 @@ static int run_dump(void)
              title->id,
              format == OzFormatNup ? "nup" : format == OzFormatFolder ? "folder" : "tar",
              scope.base, scope.updates, scope.dlc, scope.data_patches);
+    if (nup_addon_patch)
+        dump_log("NUP: add-on patches are planned too, so an add-on package carries "
+                 "its merged view\n");
 
     ui_header(t("planning what to dump...", "正在规划导出内容..."));
     present();

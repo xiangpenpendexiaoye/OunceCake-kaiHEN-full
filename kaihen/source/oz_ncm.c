@@ -248,8 +248,13 @@ Result oz_list_contents(u8 storage, const OzRecord *record, OzContent *out, int 
  * per-language icons. oz_list_contents drops it, because a dumper walks
  * filesystems and this one is only ever read file by file, so the control-data
  * export looks it up here.
+ *
+ * A Switch 2 Edition record holds one Control per program, told apart by the
+ * content's id offset (0 = the Switch 1 program, 1 = the Switch 2 one). The
+ * offset asked for wins; a record that has no such Control falls back to the
+ * first one it does have.
  */
-Result oz_control_content(u8 storage, const OzRecord *record, OzContent *out)
+Result oz_control_content(u8 storage, const OzRecord *record, u8 id_offset, OzContent *out)
 {
     if (!record || !out)
         return MAKERESULT(Module_Libnx, LibnxError_BadInput);
@@ -259,6 +264,10 @@ Result oz_control_content(u8 storage, const OzRecord *record, OzContent *out)
         return rc;
 
     int slot = oz_storage_slot(storage);
+    OzContent first;
+    bool have_first = false;
+    memset(&first, 0, sizeof(first));
+
     for (s32 at = 0;;) {
         NcmContentInfo info[16];
         s32 listed = 0;
@@ -272,16 +281,29 @@ Result oz_control_content(u8 storage, const OzRecord *record, OzContent *out)
         for (s32 i = 0; i < listed; ++i) {
             if (info[i].content_type != NcmContentType_Control)
                 continue;
-            out->id = info[i].content_id;
-            out->content_type = info[i].content_type;
-            out->attributes = (u8)(info[i].attr & 0xf);
-            out->index = 0;
-            return 0;
+            OzContent content;
+            memset(&content, 0, sizeof(content));
+            content.id = info[i].content_id;
+            content.content_type = info[i].content_type;
+            content.attributes = (u8)(info[i].attr & 0xf);
+            content.index = info[i].id_offset;
+            if (info[i].id_offset == id_offset) {
+                *out = content;
+                return 0;
+            }
+            if (!have_first) {
+                first = content;
+                have_first = true;
+            }
         }
 
         if (listed < 16)
             break;
         at += listed;
+    }
+    if (have_first) {
+        *out = first;
+        return 0;
     }
     return MAKERESULT(Module_Libnx, LibnxError_BadInput);
 }
@@ -310,6 +332,37 @@ Result oz_program_id(const char *content_path, u8 attributes, u64 *out)
 {
     *out = 0;
     return fsGetProgramId(out, content_path, (FsContentAttributes)attributes);
+}
+
+/*
+ * The program id of a content, asked of the content storage first: it keeps
+ * the id on record, so no filesystem session for the content is opened (fsGetProgramId
+ * does that, and a run that opened every content before its first RomFS mount
+ * was observed to stall in that mount). fsGetProgramId stays the fallback.
+ */
+Result oz_content_program_id(u8 storage, const OzContent *content, u64 *out)
+{
+    if (!content || !out)
+        return MAKERESULT(Module_Libnx, LibnxError_BadInput);
+    *out = 0;
+
+    Result rc = content_storage(storage);
+    if (R_SUCCEEDED(rc)) {
+        int slot = oz_storage_slot(storage);
+        u64 id = 0;
+        rc = ncmContentStorageGetProgramId(&content_storages[slot], &id, &content->id,
+                                           (FsContentAttributes)content->attributes);
+        if (R_SUCCEEDED(rc) && id) {
+            *out = id;
+            return 0;
+        }
+    }
+
+    char path[FS_MAX_PATH];
+    rc = oz_content_path(storage, &content->id, path, sizeof(path));
+    if (R_FAILED(rc))
+        return rc;
+    return oz_program_id(path, content->attributes, out);
 }
 
 /* NCM content storage command 20: the rights id a content was installed under,

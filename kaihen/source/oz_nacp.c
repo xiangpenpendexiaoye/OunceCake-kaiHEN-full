@@ -169,11 +169,11 @@ static bool read_mounted_file(const char *source, void *buf, size_t cap, size_t 
  * Fallback for a title the application manager will not answer for: mount the
  * title's control NCA and read control.nacp plus an icon straight out of it.
  *
- * ns answers 0x5010 for card titles on this console — KaiDump's log shows the
- * same ("control title=01007EF00011E000 result=0x00005010") — which is why the
- * title list had nothing but ids to show. fs opens a control NCA as filesystem
- * type 3, the same number the parent tool passes for this job
- * (engine/mounts.cjs maps control -> 3).
+ * ns answers 0x5010 for card titles on this console ("control
+ * title=01007EF00011E000 result=0x00005010"), which is why the title list had
+ * nothing but ids to show. fs opens a control NCA as filesystem type 3, the
+ * same number the parent tool passes for this job (engine/mounts.cjs maps
+ * control -> 3).
  */
 static Result control_from_nca(u64 title_id, NacpStruct *nacp, void *icon, size_t icon_cap,
                                size_t *icon_size)
@@ -192,7 +192,7 @@ static Result control_from_nca(u64 title_id, NacpStruct *nacp, void *icon, size_
                 continue;
 
             OzContent content;
-            if (R_FAILED(oz_control_content(storage, &records[i], &content)))
+            if (R_FAILED(oz_control_content(storage, &records[i], 0, &content)))
                 continue;
 
             char content_path[FS_MAX_PATH];
@@ -347,7 +347,7 @@ static Result save_from_control_nca(u64 title_id, const char *dir, char *from, s
                 continue;
 
             OzContent content;
-            if (R_FAILED(oz_control_content(storage, &records[i], &content)))
+            if (R_FAILED(oz_control_content(storage, &records[i], 0, &content)))
                 continue;
 
             char content_path[FS_MAX_PATH];
@@ -526,17 +526,19 @@ static void collect_control_icons(const char *directory, OzControl *out)
 
 /*
  * Reads a record's control NCA: control.nacp (when `want_nacp`), and every icon
- * the NCA holds (when none has been collected yet).
+ * the NCA holds (when none has been collected yet). `id_offset` picks which
+ * program's Control to read when the record holds one per program (a Switch 2
+ * Edition does).
  *
  * The update record's control carries the NACP but not always the icon files,
- * while the base record's control is the one with the icon_*.dat set (KaiDump
- * reads the icons from the base control too), so the caller walks both.
+ * while the base record's control is the one with the icon_*.dat set, so the
+ * caller walks both.
  */
-static bool control_from_record(u8 storage, const OzRecord *record, OzControl *out,
-                                bool want_nacp)
+static bool control_from_record(u8 storage, const OzRecord *record, u8 id_offset,
+                                OzControl *out, bool want_nacp)
 {
     OzContent content;
-    if (R_FAILED(oz_control_content(storage, record, &content)))
+    if (R_FAILED(oz_control_content(storage, record, id_offset, &content)))
         return false;
     char content_path[FS_MAX_PATH];
     if (R_FAILED(oz_content_path(storage, &content.id, content_path, sizeof(content_path))))
@@ -560,42 +562,46 @@ static bool control_from_record(u8 storage, const OzRecord *record, OzControl *o
     return ok;
 }
 
-Result oz_control_load(u64 title_id, OzControl *out)
+Result oz_control_load_program(u64 title_id, u8 id_offset, OzControl *out)
 {
     if (!initialized || !out)
         return MAKERESULT(Module_Libnx, LibnxError_BadInput);
     memset(out, 0, sizeof(*out));
 
-    static const NsApplicationControlSource sources[] = {
-        NsApplicationControlSource_Storage,
-        NsApplicationControlSource_CacheOnly,
-        NsApplicationControlSource_StorageOnly,
-    };
-    u64 actual = 0;
     Result rc = MAKERESULT(Module_Libnx, LibnxError_BadInput);
-    for (unsigned i = 0; i < sizeof(sources) / sizeof(*sources); ++i) {
-        actual = 0;
-        rc = nsGetApplicationControlData(sources[i], title_id, control, sizeof(*control),
-                                         &actual);
-        if (R_SUCCEEDED(rc))
-            break;
-    }
-    if (R_SUCCEEDED(rc) && actual >= sizeof(control->nacp)) {
-        memcpy(&out->nacp, &control->nacp, sizeof(out->nacp));
-        size_t available = (size_t)actual - sizeof(control->nacp);
-        if (available > sizeof(control->icon))
-            available = sizeof(control->icon);
-        if (available) {
-            out->icons[0].data = malloc(available);
-            if (out->icons[0].data) {
-                memcpy(out->icons[0].data, control->icon, available);
-                out->icons[0].size = available;
-                snprintf(out->icons[0].language, sizeof(out->icons[0].language),
-                         "AmericanEnglish");
-                out->icon_count = 1;
-            }
+    if (id_offset == 0) {
+        /* Only the application's own control is something ns knows about; a
+         * Switch 2 program's control (id offset 1) has to come from its NCA. */
+        static const NsApplicationControlSource sources[] = {
+            NsApplicationControlSource_Storage,
+            NsApplicationControlSource_CacheOnly,
+            NsApplicationControlSource_StorageOnly,
+        };
+        u64 actual = 0;
+        for (unsigned i = 0; i < sizeof(sources) / sizeof(*sources); ++i) {
+            actual = 0;
+            rc = nsGetApplicationControlData(sources[i], title_id, control, sizeof(*control),
+                                             &actual);
+            if (R_SUCCEEDED(rc))
+                break;
         }
-        return 0;
+        if (R_SUCCEEDED(rc) && actual >= sizeof(control->nacp)) {
+            memcpy(&out->nacp, &control->nacp, sizeof(out->nacp));
+            size_t available = (size_t)actual - sizeof(control->nacp);
+            if (available > sizeof(control->icon))
+                available = sizeof(control->icon);
+            if (available) {
+                out->icons[0].data = malloc(available);
+                if (out->icons[0].data) {
+                    memcpy(out->icons[0].data, control->icon, available);
+                    out->icons[0].size = available;
+                    snprintf(out->icons[0].language, sizeof(out->icons[0].language),
+                             "AmericanEnglish");
+                    out->icon_count = 1;
+                }
+            }
+            return 0;
+        }
     }
 
     /* The application manager has no record for this title (it answers 0x5010
@@ -618,7 +624,8 @@ Result oz_control_load(u64 title_id, OzControl *out)
                     (best < 0 || records[i].version > records[best].version))
                     best = i;
             bool want_nacp = !have_nacp;
-            if (best >= 0 && control_from_record(storage, &records[best], out, want_nacp) &&
+            if (best >= 0 &&
+                control_from_record(storage, &records[best], id_offset, out, want_nacp) &&
                 want_nacp)
                 have_nacp = true;
             free(records);
@@ -627,6 +634,11 @@ Result oz_control_load(u64 title_id, OzControl *out)
         }
     }
     return have_nacp ? 0 : MAKERESULT(Module_Libnx, LibnxError_BadInput);
+}
+
+Result oz_control_load(u64 title_id, OzControl *out)
+{
+    return oz_control_load_program(title_id, 0, out);
 }
 
 void oz_control_free(OzControl *control)
@@ -703,7 +715,7 @@ static const struct {
  * icon lists. A NUP without these shows a blank entry in the console's HOME
  * menu, so every one of them is built from the console's own control data.
  */
-Result oz_nup_app_meta(u64 title_id, void **out_meta, size_t *out_size)
+Result oz_nup_app_meta(u64 title_id, u8 id_offset, void **out_meta, size_t *out_size)
 {
     if (out_meta)
         *out_meta = NULL;
@@ -713,7 +725,7 @@ Result oz_nup_app_meta(u64 title_id, void **out_meta, size_t *out_size)
         return MAKERESULT(Module_Libnx, LibnxError_BadInput);
 
     OzControl control;
-    Result rc = oz_control_load(title_id, &control);
+    Result rc = oz_control_load_program(title_id, id_offset, &control);
     if (R_FAILED(rc)) {
         dump_log("nup-meta %016llx: no control data (%08x)\n",
                  (unsigned long long)title_id, (unsigned)rc);
@@ -807,8 +819,9 @@ Result oz_nup_app_meta(u64 title_id, void **out_meta, size_t *out_size)
         meta_tlv(&buffer, 0x000A, localized_icons.data, (uint32_t)localized_icons.size);
     free(localized_icons.data);
 
-    dump_log("nup-meta %016llx nacp=1 icons=%d names=%d size=%zu\n",
-             (unsigned long long)title_id, icon_languages, languages, buffer.size);
+    dump_log("nup-meta %016llx program=%u nacp=1 icons=%d names=%d size=%zu\n",
+             (unsigned long long)title_id, (unsigned)id_offset, icon_languages, languages,
+             buffer.size);
     oz_control_free(&control);
 
     if (buffer.failed || !buffer.size) {
